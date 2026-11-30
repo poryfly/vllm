@@ -4,6 +4,9 @@ This document covers the `native_codebook` quantization method for Qwen3
 additive codebook models (0.6B and 32B). It explains the checkpoint structure,
 the conversion tool, and how to run and debug inference in vLLM.
 
+For what each version changed and how it performs against the dense BF16
+baseline, see [`native_codebook_versions.md`](native_codebook_versions.md).
+
 ## Overview
 
 Qwen3 native codebook models use 8-wide block additive quantization:
@@ -177,3 +180,40 @@ DCT basis is expected. Check `basis_type` in the layer's `quantization_config`.
 
 **Slow decode**: Confirm Stage 2 (Triton) is active by checking that
 `_force_pt_path` is not set and `batch <= 16`.
+
+**Launch grouping and split-K**: at load time, fused layers group coded
+sub-projections by `(K, num_coded_blocks, has_dense, num_dense_blocks)` and
+launch once per group, writing each shard into its own columns of a
+`[batch, total_out]` buffer; `o_proj` / `down_proj` use the same kernel as a
+single-shard group. Block-dim split-K is enabled at batch 1 with
+`SPLIT = clamp(num_coded_blocks // 400, 1, 8)` (powers of two), writing float32
+partials that are reduced in a fixed order. Each half can be turned off for
+A/B runs:
+
+```bash
+VLLM_NC_MERGED_LAUNCH=0 vllm serve models/qwen3-32b-native-codebook-hf \
+  --quantization native_codebook --dtype bfloat16 --enforce-eager
+VLLM_NC_SPLIT_K=0 vllm serve models/qwen3-32b-native-codebook-hf \
+  --quantization native_codebook --dtype bfloat16 --enforce-eager
+```
+
+Reproduce the grouping and kernel checks:
+
+```bash
+python tools/native_codebook/verify_v3_grouping.py models/qwen3-32b-native-codebook-hf
+python tools/native_codebook/verify_v3_kernel.py
+python tools/native_codebook/verify_v3_real_layer.py models/qwen3-32b-native-codebook-hf 40 up_proj
+python tools/native_codebook/verify_v3_fallback.py
+```
+
+Compare greedy token ids against a baseline without touching the installed
+package (the script loads the repo modules in-process):
+
+```bash
+python tools/native_codebook/run_native_codebook_local.py \
+  --model models/qwen3-32b-native-codebook-hf --gpu 0 --max-tokens 16 \
+  --baseline 12095,13,576,6722,315,9856,374,19846,13,576,6722,315,15344,374,21718,13
+```
+
+The same loader backs `serve_native_codebook_local.py` for serving the repo
+sources directly.

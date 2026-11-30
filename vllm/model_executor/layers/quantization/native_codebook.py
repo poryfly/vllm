@@ -11,6 +11,7 @@ Stage 2: Triton/CUDA fused kernels (future).
 """
 
 import math
+import os
 from typing import Any
 
 import torch
@@ -26,7 +27,17 @@ from vllm.model_executor.utils import set_weight_attrs
 
 
 _BASIS_REFLECTIONS = 64
+
+# Max activation rows per Triton launch. Prefill stays on the reconstruction
+# path: measured 2-3x slower on the fused kernel because each fed row re-reads
+# its codebook entries, while the reconstruction cost is amortised over the
+# whole prompt. Decode (batch 1) is where the fused kernel wins.
+_MAX_TRITON_BATCH = 16
 _TRITON_FALLBACK_WARNED = False
+
+# Runtime toggles for v3 optimizations (both default enabled; set env to "0" to disable).
+_ENABLE_MERGED_LAUNCH = os.environ.get("VLLM_NC_MERGED_LAUNCH", "1") != "0"
+_ENABLE_SPLIT_K = os.environ.get("VLLM_NC_SPLIT_K", "1") != "0"
 
 
 def _warn_triton_fallback(exc: Exception) -> None:
@@ -295,6 +306,8 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
         )
         layer._nc_shard_names = shards
         layer._nc_shard_meta = dict(shard_meta_list)
+        layer._nc_output_partition_sizes = list(output_partition_sizes)
+        layer._nc_total_out = sum(output_partition_sizes)
 
     def _register_basis(
         self,
@@ -361,14 +374,214 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
             layer.register_parameter(f"{name_prefix}dense_block_indices", dense_idx)
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
-        """Move basis_vectors (loaded via weight_loader) into a buffer."""
+        """Precompute Householder factor and fused-layer launch groups."""
         if hasattr(layer, "basis_vectors"):
             bv = layer.basis_vectors
             del layer.basis_vectors
             # re-register as a buffer so it doesn't require grad
             layer.register_buffer("_basis_vectors", bv.data
                                   if isinstance(bv, nn.Parameter) else bv)
+            layer.register_buffer("_basis_factor", _compact_factor(layer._basis_vectors))
             layer._nc_has_basis = True
+
+        if hasattr(layer, "_nc_shard_names"):
+            self._build_fused_groups(layer)
+        elif hasattr(layer, "codes"):
+            self._build_standalone_group(layer)
+
+    def _build_standalone_group(self, layer: nn.Module) -> None:
+        """Single-shard launch group for o_proj / down_proj (no copies)."""
+        codes = layer.codes
+        device = codes.device
+        dense_idx = getattr(layer, "dense_block_indices", None)
+        num_dense = dense_idx.shape[0] if dense_idx is not None else 0
+
+        def i32(v: int) -> torch.Tensor:
+            return torch.tensor([v], dtype=torch.int32, device=device)
+
+        layer._nc_standalone_group = {
+            "shards": [""],
+            "num_shards": 1,
+            "total_rows": codes.shape[0],
+            "K": layer.codebooks.shape[2],
+            "num_coded_blocks": codes.shape[1],
+            "has_dense": num_dense > 0,
+            "num_dense_blocks": num_dense,
+            "row_offsets": i32(0),
+            "blk_bases": i32(0),
+            "dense_blk_bases": i32(0),
+            "col_starts": i32(0),
+            "codes": codes,
+            "codebooks": layer.codebooks,
+            "scales": layer.scales,
+            "coded_block_indices": layer.coded_block_indices,
+            "dense_values": getattr(layer, "dense_values", None),
+            "dense_block_indices": dense_idx,
+        }
+
+    def _build_fused_groups(self, layer: nn.Module) -> None:
+        """Group coded shards by (K, num_coded_blocks, has_dense, num_dense_blocks).
+
+        Pre-concatenates per-group codes/codebooks/scales/indices and records
+        per-shard column ranges in [0, total_out) derived from output_partition_sizes.
+        """
+        shards: list[str] = layer._nc_shard_names
+        part_sizes: list[int] = getattr(layer, "_nc_output_partition_sizes", [])
+        if not part_sizes or len(part_sizes) != len(shards):
+            part_sizes = []
+            for s in shards:
+                if hasattr(layer, f"{s}_weight"):
+                    part_sizes.append(getattr(layer, f"{s}_weight").shape[0])
+                else:
+                    part_sizes.append(getattr(layer, f"{s}_codes").shape[0])
+            layer._nc_output_partition_sizes = part_sizes
+            layer._nc_total_out = sum(part_sizes)
+
+        # Prefix-sum column intervals for every shard in declaration order.
+        col_ranges: dict[str, tuple[int, int]] = {}
+        cursor = 0
+        for s, sz in zip(shards, part_sizes):
+            col_ranges[s] = (cursor, cursor + sz)
+            cursor += sz
+
+        dense_shards: list[tuple[str, int, int]] = []
+        sig_order: list[tuple[int, int, bool, int]] = []
+        sig_members: dict[tuple[int, int, bool, int], list[str]] = {}
+
+        for s in shards:
+            if hasattr(layer, f"{s}_weight"):
+                c0, c1 = col_ranges[s]
+                dense_shards.append((s, c0, c1))
+                continue
+            codes = getattr(layer, f"{s}_codes")
+            codebooks = getattr(layer, f"{s}_codebooks")
+            dense_idx = getattr(layer, f"{s}_dense_block_indices", None)
+            num_coded = codes.shape[1]
+            K = codebooks.shape[2]
+            num_dense = dense_idx.shape[0] if dense_idx is not None else 0
+            has_dense = num_dense > 0
+            sig = (K, num_coded, has_dense, num_dense)
+            if sig not in sig_members:
+                sig_order.append(sig)
+                sig_members[sig] = []
+            sig_members[sig].append(s)
+
+        groups: list[dict[str, Any]] = []
+        for sig in sig_order:
+            K, num_coded, has_dense, num_dense = sig
+            members = sig_members[sig]
+            device = getattr(layer, f"{members[0]}_codes").device
+
+            row_offsets_list: list[int] = []
+            row_ends_list: list[int] = []
+            col_starts_list: list[int] = []
+            col_ranges_list: list[tuple[int, int]] = []
+            blk_bases_list: list[int] = []
+            dense_blk_bases_list: list[int] = []
+
+            row_cursor = 0
+            for idx, s in enumerate(members):
+                c0, c1 = col_ranges[s]
+                out_s = c1 - c0
+                row_offsets_list.append(row_cursor)
+                row_ends_list.append(row_cursor + out_s)
+                col_starts_list.append(c0)
+                col_ranges_list.append((c0, c1))
+                blk_bases_list.append(idx * num_coded)
+                dense_blk_bases_list.append(idx * num_dense)
+                row_cursor += out_s
+
+            if len(members) == 1:
+                s0 = members[0]
+                g_codes = getattr(layer, f"{s0}_codes")
+                g_codebooks = getattr(layer, f"{s0}_codebooks")
+                g_scales = getattr(layer, f"{s0}_scales")
+                g_coded_idx = getattr(layer, f"{s0}_coded_block_indices")
+                g_dense_vals = getattr(layer, f"{s0}_dense_values", None)
+                g_dense_idx = getattr(layer, f"{s0}_dense_block_indices", None)
+            else:
+                g_codes = torch.cat(
+                    [getattr(layer, f"{s}_codes") for s in members], dim=0
+                ).contiguous()
+                g_codebooks = torch.cat(
+                    [getattr(layer, f"{s}_codebooks") for s in members], dim=0
+                ).contiguous()
+                g_scales = torch.cat(
+                    [getattr(layer, f"{s}_scales") for s in members], dim=0
+                ).contiguous()
+                g_coded_idx = torch.cat(
+                    [getattr(layer, f"{s}_coded_block_indices") for s in members], dim=0
+                ).contiguous()
+                if has_dense:
+                    g_dense_vals = torch.cat(
+                        [getattr(layer, f"{s}_dense_values") for s in members], dim=0
+                    ).contiguous()
+                    g_dense_idx = torch.cat(
+                        [getattr(layer, f"{s}_dense_block_indices") for s in members],
+                        dim=0,
+                    ).contiguous()
+                else:
+                    g_dense_vals = None
+                    g_dense_idx = None
+
+                # Rebind per-shard params to views of the group tensors so the
+                # concatenation does not keep a second copy resident.
+                for i, s in enumerate(members):
+                    r0, r1 = row_offsets_list[i], row_ends_list[i]
+                    b0 = blk_bases_list[i]
+                    getattr(layer, f"{s}_codes").data = g_codes[r0:r1]
+                    getattr(layer, f"{s}_scales").data = g_scales[r0:r1]
+                    getattr(layer, f"{s}_codebooks").data = (
+                        g_codebooks[b0:b0 + num_coded]
+                    )
+                    getattr(layer, f"{s}_coded_block_indices").data = (
+                        g_coded_idx[b0:b0 + num_coded]
+                    )
+                    if has_dense:
+                        d0 = dense_blk_bases_list[i]
+                        getattr(layer, f"{s}_dense_values").data = (
+                            g_dense_vals[r0:r1]
+                        )
+                        getattr(layer, f"{s}_dense_block_indices").data = (
+                            g_dense_idx[d0:d0 + num_dense]
+                        )
+
+            groups.append({
+                "signature": sig,
+                "shards": members,
+                "num_shards": len(members),
+                "total_rows": row_cursor,
+                "K": K,
+                "num_coded_blocks": num_coded,
+                "has_dense": has_dense,
+                "num_dense_blocks": num_dense,
+                "col_ranges": col_ranges_list,
+                "row_offsets": torch.tensor(
+                    row_offsets_list, dtype=torch.int32, device=device
+                ),
+                "row_ends": torch.tensor(
+                    row_ends_list, dtype=torch.int32, device=device
+                ),
+                "col_starts": torch.tensor(
+                    col_starts_list, dtype=torch.int32, device=device
+                ),
+                "blk_bases": torch.tensor(
+                    blk_bases_list, dtype=torch.int32, device=device
+                ),
+                "dense_blk_bases": torch.tensor(
+                    dense_blk_bases_list, dtype=torch.int32, device=device
+                ),
+                "codes": g_codes,
+                "codebooks": g_codebooks,
+                "scales": g_scales,
+                "coded_block_indices": g_coded_idx,
+                "dense_values": g_dense_vals,
+                "dense_block_indices": g_dense_idx,
+            })
+
+        layer._nc_dense_shards = dense_shards
+        layer._nc_groups = groups
+        layer._nc_col_ranges = col_ranges
 
     # ------------------------------------------------------------------
     # Forward (apply)
@@ -395,12 +608,41 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
         basis_vectors = getattr(layer, "_basis_vectors", None)
         basis_type = getattr(layer, "_basis_type", "dct") if basis_vectors is not None else None
 
-        # Use Triton kernel for decode (batch <= 16); PyTorch reference for prefill
+        # Fused Triton path for decode-sized batches; the reconstruction path
+        # is used for prefill, where it amortises better (see _MAX_TRITON_BATCH).
         x2d = x.reshape(-1, x.shape[-1])
         batch = x2d.shape[0]
-        use_triton = (batch <= 16
+        use_triton = (batch <= _MAX_TRITON_BATCH
                       and x2d.device.type == "cuda"
                       and not getattr(layer, "_force_pt_path", False))
+
+        if use_triton and _ENABLE_SPLIT_K and hasattr(layer, "_nc_standalone_group"):
+            try:
+                from .native_codebook_triton import (
+                    apply_basis_q_batched,
+                    native_codebook_group_gemv,
+                )
+
+                group = layer._nc_standalone_group
+                if basis_vectors is not None:
+                    xt = apply_basis_q_batched(
+                        x2d, basis_vectors, basis_type or "dct",
+                        getattr(layer, "_basis_factor", None),
+                    ).to(torch.bfloat16)
+                else:
+                    xt = x2d
+                out = torch.empty(
+                    batch, group["total_rows"], device=x2d.device,
+                    dtype=torch.bfloat16,
+                )
+                native_codebook_group_gemv(xt.contiguous(), group, out)
+                out = out.reshape(*x.shape[:-1], -1)
+                if bias is not None:
+                    out = out + bias
+                return out
+            except Exception as e:
+                _warn_triton_fallback(e)
+                use_triton = False
 
         if use_triton:
             try:
@@ -424,21 +666,44 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
 
         x2d = x.reshape(-1, x.shape[-1])
         batch = x2d.shape[0]
-        use_triton = (batch <= 16
+        use_triton = (batch <= _MAX_TRITON_BATCH
                       and x2d.device.type == "cuda"
                       and not getattr(layer, "_force_pt_path", False))
 
         # Apply Q transform to x once — shared across sub-projections in this layer
         if basis_vectors is not None:
+            factor = getattr(layer, "_basis_factor", None)
             if use_triton:
                 from .native_codebook_triton import apply_basis_q_batched
                 x_transformed = apply_basis_q_batched(
-                    x2d, basis_vectors, basis_type or "dct"
+                    x2d, basis_vectors, basis_type or "dct", factor
                 ).to(x2d.dtype)
             else:
-                x_transformed = _apply_basis_q(x2d, basis_vectors, basis_type or "dct").to(x2d.dtype)
+                x_transformed = _apply_basis_q(
+                    x2d, basis_vectors, basis_type or "dct", factor
+                ).to(x2d.dtype)
         else:
             x_transformed = x2d
+
+        if use_triton and _ENABLE_MERGED_LAUNCH and hasattr(layer, "_nc_groups"):
+            try:
+                from .native_codebook_triton import native_codebook_fused_forward
+
+                dense = [
+                    (getattr(layer, f"{n}_weight"), c0, c1)
+                    for n, c0, c1 in layer._nc_dense_shards
+                ]
+                out = native_codebook_fused_forward(
+                    x2d, x_transformed, layer._nc_groups, dense,
+                    layer._nc_total_out, _ENABLE_SPLIT_K,
+                )
+                out = out.reshape(*x.shape[:-1], out.shape[-1])
+                if bias is not None:
+                    out = out + bias
+                return out
+            except Exception as e:
+                _warn_triton_fallback(e)
+                use_triton = False
 
         parts = []
         for shard in shards:
@@ -495,6 +760,7 @@ def _triton_apply(
         dense_idx,
         basis_vectors,
         basis_type or "identity",
+        getattr(layer, "_basis_factor", None),
     )
 
 
@@ -540,7 +806,10 @@ def _reconstruct_weight(
 
     # Apply Q^T on weight side (inverse transform) if basis is not identity
     if basis_vectors is not None:
-        coefficients = _apply_basis_qt(basis_vectors, coefficients, basis_type or "dct")
+        coefficients = _apply_basis_qt(
+            basis_vectors, coefficients, basis_type or "dct",
+            getattr(layer, "_basis_factor", None),
+        )
 
     return (coefficients * scales[:, None]).to(compute_dtype)
 
@@ -571,35 +840,41 @@ def _idct(x: torch.Tensor) -> torch.Tensor:
     return torch.fft.irfft(spectrum, n=2 * n, dim=-1)[..., :n]
 
 
-def _householder_sequence(v: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-    """Apply H(v0)...H(vR-1) to rows of x (each row is a vector)."""
-    y = x.float()
-    norms_sq = (v * v).sum(dim=-1)  # [R]
-    for i in range(len(v)):
-        row = v[i].float()
-        y = y - (2 * (y @ row) / norms_sq[i]).unsqueeze(-1) * row
-    return y
+def _compact_factor(vectors: torch.Tensor) -> torch.Tensor:
+    """Factor the reflection chain once: H(v0)...H(vR-1) = I - V.T @ T @ V.
+
+    Applying T as a single matmul replaces R sequential rank-one updates,
+    which dominated 32B decode latency.
+    """
+    v = vectors.float()
+    gram = v @ v.T
+    inverse = torch.triu(gram, diagonal=1) + torch.diag(gram.diagonal() * 0.5)
+    eye = torch.eye(len(v), device=v.device, dtype=v.dtype)
+    return torch.linalg.solve_triangular(inverse, eye, upper=True)
 
 
-def _householder_sequence_T(v: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-    """Apply H(vR-1)...H(v0) to rows of x (transpose = reverse order)."""
-    y = x.float()
-    norms_sq = (v * v).sum(dim=-1)
-    for i in range(len(v) - 1, -1, -1):
-        row = v[i].float()
-        y = y - (2 * (y @ row) / norms_sq[i]).unsqueeze(-1) * row
-    return y
-
-
-def _apply_basis_q(x: torch.Tensor, vectors: torch.Tensor, basis_type: str) -> torch.Tensor:
-    """Apply Q to activation x: Q = H(vR-1)...H(v0) @ DCT (or identity)."""
+def _apply_basis_q(
+    x: torch.Tensor,
+    vectors: torch.Tensor,
+    basis_type: str,
+    factor: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply Q = H(vR-1)...H(v0) @ DCT (or identity) to rows of x."""
     y = _dct(x) if basis_type == "dct" else x.float()
-    return _householder_sequence(vectors, y)
+    v = vectors.float()
+    t = factor.float() if factor is not None else _compact_factor(vectors)
+    return y - ((y @ v.T) @ t) @ v
 
 
 def _apply_basis_qt(
-    vectors: torch.Tensor, weight_rows: torch.Tensor, basis_type: str
+    vectors: torch.Tensor,
+    weight_rows: torch.Tensor,
+    basis_type: str,
+    factor: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply Q^T to weight rows (inverse transform)."""
-    y = _householder_sequence_T(vectors, weight_rows)
+    """Apply Q^T (inverse transform) to rows of weight_rows."""
+    v = vectors.float()
+    t = factor.float() if factor is not None else _compact_factor(vectors)
+    y = weight_rows.float()
+    y = y - ((y @ v.T) @ t.T) @ v
     return _idct(y) if basis_type == "dct" else y

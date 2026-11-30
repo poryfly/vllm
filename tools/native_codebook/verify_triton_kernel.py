@@ -157,6 +157,23 @@ def test_with_basis():
         return False
 
 
+def test_v3_kernels():
+    """v3 grouped launch + split-K cases; see verify_v3_kernel.py."""
+    import pathlib
+    import runpy
+
+    if not torch.cuda.is_available():
+        print("SKIP: Triton kernel requires CUDA")
+        return
+    script = pathlib.Path(__file__).resolve().with_name("verify_v3_kernel.py")
+    try:
+        runpy.run_path(str(script), run_name="__main__")
+    except AssertionError as e:
+        print(f"✗ FAIL: {e!r}")
+        return False
+    return True
+
+
 if __name__ == "__main__":
     print("=" * 60)
     print("Verifying Stage 2 (Triton) vs Stage 1 (PyTorch)")
@@ -173,6 +190,11 @@ if __name__ == "__main__":
     print("\n[Test 2] DCT + Householder basis")
     total += 1
     if test_with_basis():
+        passed += 1
+
+    print("\n[Test 3] v3 grouped launch + split-K (K=128/256, dense, SPLIT 1/8, merged)")
+    total += 1
+    if test_v3_kernels():
         passed += 1
 
     print("\n" + "=" * 60)

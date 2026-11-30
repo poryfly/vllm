@@ -140,6 +140,173 @@ def _nc_gemv_kernel(
 
 
 # ---------------------------------------------------------------------------
+# v3: grouped launch + block-dim split-K with deterministic two-step reduction
+# ---------------------------------------------------------------------------
+
+_MAX_SPLIT = 8
+_SPLIT_BLOCKS_PER_SEGMENT = 400
+
+
+def pick_split(num_coded_blocks: int, batch: int) -> int:
+    """SPLIT = clamp(blocks // 400, 1, 8), rounded down to a power of two.
+
+    Forced to 1 when batch > 1: the grid already carries the batch dimension.
+    """
+    if batch > 1:
+        return 1
+    split = max(1, min(_MAX_SPLIT, num_coded_blocks // _SPLIT_BLOCKS_PER_SEGMENT))
+    while split & (split - 1):
+        split -= 1
+    return split
+
+
+@triton.jit
+def _nc_shard_of(row, row_offsets_ptr, NUM_SHARDS: tl.constexpr):
+    shard = row * 0
+    for i in tl.static_range(1, NUM_SHARDS):
+        shard += (row >= tl.load(row_offsets_ptr + i)).to(tl.int32)
+    return shard
+
+
+@triton.jit
+def _nc_group_kernel(
+    x_ptr,           # [batch, in_features] bf16
+    codes_ptr,       # [total_rows, num_coded_blocks, 2] uint8
+    codebooks_ptr,   # [NUM_SHARDS * num_coded_blocks, 2, K, 8] bf16
+    scales_ptr,      # [total_rows] bf16
+    coded_idx_ptr,   # [NUM_SHARDS * num_coded_blocks] int32
+    dense_ptr,       # [total_rows, num_dense_blocks * 8] bf16
+    dense_idx_ptr,   # [NUM_SHARDS * num_dense_blocks] int32
+    row_offsets_ptr,  # [NUM_SHARDS] int32, first group row of each shard
+    blk_bases_ptr,   # [NUM_SHARDS] int32, first coded block of each shard
+    dense_bases_ptr,  # [NUM_SHARDS] int32, first dense block of each shard
+    col_starts_ptr,  # [NUM_SHARDS] int32, first output column of each shard
+    bias_ptr,        # [total_out] or dummy
+    out_ptr,         # [batch, total_out] bf16
+    scratch_ptr,     # [SPLIT, batch, total_rows] fp32 (SPLIT > 1 only)
+    in_features: tl.constexpr,
+    total_rows: tl.constexpr,
+    total_out: tl.constexpr,
+    num_coded_blocks: tl.constexpr,
+    K: tl.constexpr,
+    num_dense_blocks: tl.constexpr,
+    NUM_SHARDS: tl.constexpr,
+    SPLIT: tl.constexpr,
+    HAS_DENSE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_BLOCKS: tl.constexpr,
+):
+    """One program per (group row, batch row, split segment)."""
+    row = tl.program_id(0)
+    b = tl.program_id(1)
+    sp = tl.program_id(2)
+    nb = tl.num_programs(1)
+    shard = _nc_shard_of(row, row_offsets_ptr, NUM_SHARDS)
+    blk_base = tl.load(blk_bases_ptr + shard)
+    x_row = x_ptr + b * in_features
+    lane = tl.arange(0, 8)
+
+    chunk = (num_coded_blocks + SPLIT - 1) // SPLIT
+    start = sp * chunk
+    stop = tl.minimum(start + chunk, num_coded_blocks)
+
+    acc = tl.zeros([BLOCK_BLOCKS, 8], dtype=tl.float32)
+    for blk_start in range(start, stop, BLOCK_BLOCKS):
+        blk_offs = blk_start + tl.arange(0, BLOCK_BLOCKS)
+        blk_mask = blk_offs < stop
+        code_base = codes_ptr + row.to(tl.int64) * num_coded_blocks * 2 + blk_offs * 2
+        code0 = tl.load(code_base, mask=blk_mask, other=0).to(tl.int32)
+        code1 = tl.load(code_base + 1, mask=blk_mask, other=0).to(tl.int32)
+        book = codebooks_ptr + (blk_base + blk_offs)[:, None] * 2 * K * 8
+        w0 = tl.load(
+            book + code0[:, None] * 8 + lane[None, :],
+            mask=blk_mask[:, None], other=0.0,
+        ).to(tl.float32)
+        w1 = tl.load(
+            book + K * 8 + code1[:, None] * 8 + lane[None, :],
+            mask=blk_mask[:, None], other=0.0,
+        ).to(tl.float32)
+        blk_col = tl.load(
+            coded_idx_ptr + blk_base + blk_offs, mask=blk_mask, other=0
+        ).to(tl.int32)
+        xs = tl.load(
+            x_row + blk_col[:, None] * 8 + lane[None, :],
+            mask=blk_mask[:, None], other=0.0,
+        ).to(tl.float32)
+        acc = acc + (w0 + w1) * xs
+
+    dot = tl.sum(tl.sum(acc, axis=1), axis=0)
+
+    if SPLIT == 1:
+        if HAS_DENSE:
+            dense_base = tl.load(dense_bases_ptr + shard)
+            for d in range(0, num_dense_blocks):
+                dcol = tl.load(dense_idx_ptr + dense_base + d).to(tl.int32)
+                dw = tl.load(
+                    dense_ptr + row.to(tl.int64) * num_dense_blocks * 8 + d * 8 + lane
+                ).to(tl.float32)
+                xi = tl.load(x_row + dcol * 8 + lane).to(tl.float32)
+                dot = dot + tl.sum(dw * xi, axis=0)
+        res = dot * tl.load(scales_ptr + row).to(tl.float32)
+        col = tl.load(col_starts_ptr + shard) + (row - tl.load(row_offsets_ptr + shard))
+        if HAS_BIAS:
+            res = res + tl.load(bias_ptr + col).to(tl.float32)
+        tl.store(out_ptr + b * total_out + col, res.to(tl.bfloat16))
+    else:
+        tl.store(scratch_ptr + (sp * nb + b) * total_rows + row, dot)
+
+
+@triton.jit
+def _nc_reduce_kernel(
+    x_ptr,
+    dense_ptr,
+    dense_idx_ptr,
+    scales_ptr,
+    row_offsets_ptr,
+    dense_bases_ptr,
+    col_starts_ptr,
+    bias_ptr,
+    out_ptr,
+    scratch_ptr,
+    in_features: tl.constexpr,
+    total_rows: tl.constexpr,
+    total_out: tl.constexpr,
+    num_dense_blocks: tl.constexpr,
+    NUM_SHARDS: tl.constexpr,
+    SPLIT: tl.constexpr,
+    HAS_DENSE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+):
+    """Sum splits in fixed order, add retained dense blocks once, scale, store."""
+    row = tl.program_id(0)
+    b = tl.program_id(1)
+    nb = tl.num_programs(1)
+    shard = _nc_shard_of(row, row_offsets_ptr, NUM_SHARDS)
+    lane = tl.arange(0, 8)
+
+    dot = tl.load(scratch_ptr + b * total_rows + row)
+    for sp in tl.static_range(1, SPLIT):
+        dot = dot + tl.load(scratch_ptr + (sp * nb + b) * total_rows + row)
+
+    if HAS_DENSE:
+        x_row = x_ptr + b * in_features
+        dense_base = tl.load(dense_bases_ptr + shard)
+        for d in range(0, num_dense_blocks):
+            dcol = tl.load(dense_idx_ptr + dense_base + d).to(tl.int32)
+            dw = tl.load(
+                dense_ptr + row.to(tl.int64) * num_dense_blocks * 8 + d * 8 + lane
+            ).to(tl.float32)
+            xi = tl.load(x_row + dcol * 8 + lane).to(tl.float32)
+            dot = dot + tl.sum(dw * xi, axis=0)
+
+    res = dot * tl.load(scales_ptr + row).to(tl.float32)
+    col = tl.load(col_starts_ptr + shard) + (row - tl.load(row_offsets_ptr + shard))
+    if HAS_BIAS:
+        res = res + tl.load(bias_ptr + col).to(tl.float32)
+    tl.store(out_ptr + b * total_out + col, res.to(tl.bfloat16))
+
+
+# ---------------------------------------------------------------------------
 # Householder + DCT basis transform on input (batch of vectors)
 # ---------------------------------------------------------------------------
 
@@ -159,13 +326,18 @@ def apply_basis_q_batched(
     x: torch.Tensor,
     vectors: torch.Tensor,
     basis_type: str = "dct",
+    factor: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply Q = H(vR-1)...H(v0) @ DCT to each row of x.
+
+    Uses the compact form I - V.T @ T @ V, which turns R sequential
+    rank-one updates into three matmuls.
 
     Args:
         x: [batch, in_features] or [in_features]
         vectors: [R, in_features] Householder reflection vectors (bf16 or fp32)
         basis_type: "dct" or "identity"
+        factor: precomputed T from the layer; derived from `vectors` if absent
 
     Returns tensor of same shape as x in float32.
     """
@@ -175,11 +347,15 @@ def apply_basis_q_batched(
 
     y = _dct_torch(x) if basis_type == "dct" else x.float()
     v = vectors.float()
-    norms_sq = (v * v).sum(dim=-1)  # [R]
+    if factor is None:
+        gram = v @ v.T
+        inverse = torch.triu(gram, diagonal=1) + torch.diag(gram.diagonal() * 0.5)
+        eye = torch.eye(len(v), device=v.device, dtype=v.dtype)
+        factor = torch.linalg.solve_triangular(inverse, eye, upper=True)
+    else:
+        factor = factor.float()
 
-    for i in range(len(v)):
-        row = v[i]
-        y = y - (2 * (y @ row) / norms_sq[i]).unsqueeze(-1) * row
+    y = y - ((y @ v.T) @ factor) @ v
 
     return y.squeeze(0) if squeeze else y
 
@@ -198,10 +374,12 @@ def native_codebook_gemv(
     dense_block_indices: torch.Tensor | None,  # [num_dense] int32
     basis_vectors: torch.Tensor | None,  # [R, in_features] bf16
     basis_type: str = "dct",
+    basis_factor: torch.Tensor | None = None,  # precomputed T for the reflection chain
 ) -> torch.Tensor:
     """Fused native codebook GEMV.
 
-    For batch > 1 (prefill), applies the kernel row-by-row over the batch.
+    Prefill-sized batches are served by the reconstruction path upstream; this
+    kernel is used for decode, where it avoids materialising the dense weight.
     Returns [batch, out_features] bf16.
     """
     assert x.ndim == 2, "x must be [batch, in_features]"
@@ -214,7 +392,9 @@ def native_codebook_gemv(
 
     # Apply basis transform to x once for all output rows
     if basis_vectors is not None:
-        x_t = apply_basis_q_batched(x, basis_vectors, basis_type).to(torch.bfloat16)
+        x_t = apply_basis_q_batched(
+            x, basis_vectors, basis_type, basis_factor
+        ).to(torch.bfloat16)
     else:
         x_t = x
     if not x_t.is_contiguous():
@@ -263,3 +443,143 @@ def native_codebook_gemv(
     )
 
     return output
+
+
+_EMPTY_F32: dict = {}
+
+
+def _placeholders(device):
+    bf = _EMPTY_BF16.get(device)
+    i32 = _EMPTY_I32.get(device)
+    f32 = _EMPTY_F32.get(device)
+    if bf is None or i32 is None or f32 is None:
+        bf = torch.empty(1, device=device, dtype=torch.bfloat16)
+        i32 = torch.empty(1, device=device, dtype=torch.int32)
+        f32 = torch.empty(1, device=device, dtype=torch.float32)
+        _EMPTY_BF16[device] = bf
+        _EMPTY_I32[device] = i32
+        _EMPTY_F32[device] = f32
+    return bf, i32, f32
+
+
+def native_codebook_group_gemv(
+    x: torch.Tensor,
+    group: dict,
+    out: torch.Tensor,
+    split: int | None = None,
+) -> None:
+    """Fused GEMV for one launch group; writes its columns of `out` in place.
+
+    Args:
+        x: `[batch, in_features]` basis-transformed activations, contiguous.
+        group: launch group built by `_build_fused_groups`.
+        out: `[batch, total_out]` bf16 buffer shared by all groups of the layer.
+        split: block-dim segments; derived from `pick_split` when None.
+    """
+    batch, in_features = x.shape
+    total_rows = group['total_rows']
+    num_coded = group['num_coded_blocks']
+    num_dense = group['num_dense_blocks']
+    has_dense = group['has_dense']
+    if batch > 1:
+        split = 1
+    elif split is None:
+        split = pick_split(num_coded, batch)
+    ph_bf, ph_i32, ph_f32 = _placeholders(x.device)
+    dense_vals = group['dense_values'] if has_dense else ph_bf
+    dense_idx = group['dense_block_indices'] if has_dense else ph_i32
+    if split > 1:
+        scratch = torch.empty(
+            split, batch, total_rows, device=x.device, dtype=torch.float32
+        )
+    else:
+        scratch = ph_f32
+    chunk = -(-num_coded // split)
+    block_blocks = 64 if chunk >= 64 else 32
+    total_out = out.shape[1]
+
+    _nc_group_kernel[(total_rows, batch, split)](
+        x,
+        group['codes'],
+        group['codebooks'],
+        group['scales'],
+        group['coded_block_indices'],
+        dense_vals,
+        dense_idx,
+        group['row_offsets'],
+        group['blk_bases'],
+        group['dense_blk_bases'],
+        group['col_starts'],
+        ph_bf,
+        out,
+        scratch,
+        in_features=in_features,
+        total_rows=total_rows,
+        total_out=total_out,
+        num_coded_blocks=num_coded,
+        K=group['K'],
+        num_dense_blocks=num_dense,
+        NUM_SHARDS=group['num_shards'],
+        SPLIT=split,
+        HAS_DENSE=has_dense,
+        HAS_BIAS=False,
+        BLOCK_BLOCKS=block_blocks,
+        num_warps=4,
+        num_stages=2,
+    )
+    if split > 1:
+        _nc_reduce_kernel[(total_rows, batch)](
+            x,
+            dense_vals,
+            dense_idx,
+            group['scales'],
+            group['row_offsets'],
+            group['dense_blk_bases'],
+            group['col_starts'],
+            ph_bf,
+            out,
+            scratch,
+            in_features=in_features,
+            total_rows=total_rows,
+            total_out=total_out,
+            num_dense_blocks=num_dense,
+            NUM_SHARDS=group['num_shards'],
+            SPLIT=split,
+            HAS_DENSE=has_dense,
+            HAS_BIAS=False,
+            num_warps=1,
+        )
+
+
+def native_codebook_fused_forward(
+    x2d: torch.Tensor,
+    x_t: torch.Tensor,
+    groups: list,
+    dense_shards: list,
+    total_out: int,
+    enable_split: bool = True,
+) -> torch.Tensor:
+    """Run all launch groups and dense shards of one fused layer.
+
+    Args:
+        x2d: raw activations, used by the retained dense sub-projections.
+        x_t: basis-transformed activations, used by the coded groups.
+        groups: launch groups from `_build_fused_groups`.
+        dense_shards: `(weight, col_start, col_end)` per dense sub-projection.
+        total_out: width of the fused output.
+        enable_split: allow block-dim split-K on batch 1.
+
+    Returns:
+        `[batch, total_out]` bf16, written column-range by column-range.
+    """
+    batch = x2d.shape[0]
+    out = torch.empty(batch, total_out, device=x2d.device, dtype=torch.bfloat16)
+    xt = x_t.contiguous()
+    for g in groups:
+        native_codebook_group_gemv(xt, g, out, None if enable_split else 1)
+    for w, c0, c1 in dense_shards:
+        if batch == 1:
+            torch.mm(x2d, w.t(), out=out[:, c0:c1])
+        else:
+            out[:, c0:c1].copy_(torch.nn.functional.linear(x2d, w))
+    return out
