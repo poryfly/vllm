@@ -1,0 +1,179 @@
+# Native Codebook Quantization (`native_codebook`)
+
+This document covers the `native_codebook` quantization method for Qwen3
+additive codebook models (0.6B and 32B). It explains the checkpoint structure,
+the conversion tool, and how to run and debug inference in vLLM.
+
+## Overview
+
+Qwen3 native codebook models use 8-wide block additive quantization:
+each input group of 8 columns is encoded as a sum of two codebook entries
+(dual-table design). The 32B model additionally applies a DCT-II and a chain
+of Householder reflections to the input activations before the GEMV.
+
+The workflow is:
+
+1. **Convert** the native checkpoint to a standard HuggingFace safetensors
+   directory with `convert_to_hf_safetensors.py`.
+2. **Verify** the conversion with `verify_conversion.py`.
+3. **Serve** the converted checkpoint with `vllm serve` or `vllm.LLM` —
+   vLLM recognises `quant_method: "native_codebook"` in `config.json`
+   automatically.
+
+## Quantization config fields
+
+The `quantization_config` block written by the converter into `config.json`:
+
+```json
+{
+  "quant_method": "native_codebook",
+  "block_width": 8,
+  "num_tables": 2,
+  "version": "1.0",
+  "layers": {
+    "0": {
+      "q_proj":   { "mode": "coded",   "codebook_size": 256, "num_coded_blocks": 128,
+                    "num_dense_blocks": 0, "basis_type": "identity", "basis_ref": null },
+      "o_proj":   { "mode": "dense" },
+      ...
+    }
+  }
+}
+```
+
+| Field | Description |
+|---|---|
+| `mode` | `"coded"`, `"mixed"` (coded + dense blocks), or `"dense"` |
+| `codebook_size` | Entries per table: 128 (K=128) or 256 (K=256) |
+| `num_coded_blocks` | Number of 8-wide coded input blocks |
+| `num_dense_blocks` | Number of retained dense input blocks (0 for most layers) |
+| `basis_type` | `"identity"` (0.6B) or `"dct"` (32B) |
+| `basis_ref` | HF tensor key for the Householder reflection vectors (32B only) |
+
+## Tensor layout in safetensors
+
+For each coded or mixed projection with prefix `model.layers.{i}.{scope}.{proj}`:
+
+| Tensor key suffix | Shape | dtype | Description |
+|---|---|---|---|
+| `.codes` | `[out, num_coded_blocks, 2]` | uint8 | Table indices |
+| `.codebooks` | `[num_coded_blocks, 2, K, 8]` | bf16 | Dual codebooks |
+| `.scales` | `[out]` | bf16 | Per-output-row scale |
+| `.coded_block_indices` | `[num_coded_blocks]` | int32 | Input block positions |
+| `.dense_values` | `[out, num_dense*8]` | bf16 | Retained dense inputs (mixed only) |
+| `.dense_block_indices` | `[num_dense]` | int32 | Dense block positions (mixed only) |
+
+Householder basis vectors are stored at:
+`model.layers.{i}.native_codebook_basis.{group}` where `{group}` is one of
+`qkv`, `o`, `gate_up`, `down`.
+
+Dense projections use the standard `model.layers.{i}.{scope}.{proj}.weight`
+key.
+
+## Conversion tool
+
+```bash
+python tools/native_codebook/convert_to_hf_safetensors.py \
+  --src models/qwen3-0.6b-50-native-public \
+  --dst models/qwen3-0.6b-native-codebook-hf \
+  --shard-gb 4 \
+  --verbose
+```
+
+```bash
+python tools/native_codebook/convert_to_hf_safetensors.py \
+  --src models/qwen3-32b-50-native-public \
+  --dst models/qwen3-32b-native-codebook-hf \
+  --shard-gb 4 \
+  --verbose
+```
+
+The converter auto-detects source format (`tree` for 0.6B, `layered` for 32B).
+The 32B conversion streams one layer at a time to avoid OOM.
+
+## Numerical verification
+
+```bash
+# Full 0.6B verification (all 196 projections, zero error expected)
+python tools/native_codebook/verify_conversion.py \
+  --src models/qwen3-0.6b-50-native-public \
+  --dst models/qwen3-0.6b-native-codebook-hf
+
+# 32B spot-check layers 0, 10, 40, 63
+python tools/native_codebook/verify_conversion.py \
+  --src models/qwen3-32b-50-native-public \
+  --dst models/qwen3-32b-native-codebook-hf \
+  --layers 0,10,40,63
+```
+
+Expected output: `All checks passed ✓`.
+
+## Serving with vLLM
+
+```bash
+# Single-GPU 0.6B
+vllm serve models/qwen3-0.6b-native-codebook-hf \
+  --quantization native_codebook \
+  --dtype bfloat16
+
+# Multi-GPU 32B (4× H20)
+vllm serve models/qwen3-32b-native-codebook-hf \
+  --quantization native_codebook \
+  --tensor-parallel-size 4 \
+  --dtype bfloat16
+```
+
+The `--quantization native_codebook` flag is optional when `config.json`
+already declares `quant_method: "native_codebook"`.
+
+## Execution stages
+
+### Stage 1 — PyTorch reference path (default)
+
+`NativeCodebookLinearMethod.apply()` reconstructs the full weight matrix from
+codes + codebooks + scales using `torch.gather`, applies optional basis
+transforms, then calls `F.linear`. This path is correct but memory-intensive
+at large batch sizes.
+
+### Stage 2 — Triton fused kernel
+
+For decode (batch ≤ 16) on CUDA, `apply()` dispatches to
+`native_codebook_triton.native_codebook_gemv()`. The kernel fuses:
+
+1. Codebook lookup (table 0 + table 1 per block)
+2. Element-wise add of two entries
+3. Dot product with the input slice
+4. Output scale multiply
+
+The input-side basis transform (DCT + Householder) is applied once per
+fused projection group before dispatching per-shard kernels.
+
+Stage 2 falls back silently to Stage 1 on any exception.
+
+To force Stage 1 for debugging, set `layer._force_pt_path = True` on the
+linear layers.
+
+## Benchmarking
+
+```bash
+python tools/native_codebook/benchmark_native_codebook.py \
+  --model models/qwen3-0.6b-native-codebook-hf \
+  --prompt "Tell me about the history of AI." \
+  --max-tokens 64 \
+  --stage both \
+  --runs 5
+```
+
+## Debugging tips
+
+**Unknown quantization method error**: Ensure `native_codebook` is in
+`QuantizationMethods` in `vllm/model_executor/layers/quantization/__init__.py`.
+
+**Shape mismatch on load**: Check that `quantization_config.layers` in
+`config.json` matches the actual tensors. Re-run the converter with `--verbose`.
+
+**NaN in output**: Usually caused by an identity basis being applied where a
+DCT basis is expected. Check `basis_type` in the layer's `quantization_config`.
+
+**Slow decode**: Confirm Stage 2 (Triton) is active by checking that
+`_force_pt_path` is not set and `batch <= 16`.
