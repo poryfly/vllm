@@ -4,6 +4,8 @@
 Supports:
   - Qwen3-0.6B: single tree.json + payload.safetensors (identity basis)
   - Qwen3-32B: per-layer layerN.json + layerN.safetensors + extra.* (DCT+Householder basis)
+  - Qwen3.8-27B: deployment.json (schema qwen38-standalone-compressed-v1)
+    + per-tensor .books/.codes/.scales safetensors (identity basis)
 
 Output: standard HF directory with sharded safetensors, model.safetensors.index.json,
 config.json (with quantization_config), and copied tokenizer files.
@@ -37,17 +39,25 @@ TOKENIZER_FILES = (
     "tokenizer.json", "tokenizer_config.json", "tokenizer.model",
     "generation_config.json", "chat_template.jinja",
     "special_tokens_map.json", "vocab.json", "merges.txt",
+    # Multimodal (Qwen3.5 VL) processor configs.
+    "preprocessor_config.json", "video_preprocessor_config.json",
 )
 
 
 def detect_format(src: Path) -> str:
     if (src / "tree.json").exists() and (src / "payload.safetensors").exists():
         return "tree"
-    if (src / "deployment.json").exists() and (src / "extra.safetensors").exists():
-        return "layered"
+    dep = src / "deployment.json"
+    if dep.exists():
+        schema = json.loads(dep.read_bytes()).get("schema")
+        if schema == "qwen38-standalone-compressed-v1":
+            return "qwen38"
+        if (src / "extra.safetensors").exists():
+            return "layered"
     raise ValueError(
         f"Cannot detect format in {src}: expected either "
-        "tree.json+payload.safetensors or deployment.json+extra.safetensors"
+        "tree.json+payload.safetensors, deployment.json+extra.safetensors, "
+        "or a qwen38-standalone-compressed-v1 deployment.json"
     )
 
 
@@ -371,6 +381,86 @@ def convert_layered(src: Path, dst: Path, shard_bytes: int, verbose: bool) -> No
 
 
 # ---------------------------------------------------------------------------
+# Qwen3.8-27B conversion
+# ---------------------------------------------------------------------------
+
+def convert_qwen38(src: Path, dst: Path, shard_bytes: int, verbose: bool) -> None:
+    print(f"[27B] Reading deployment.json from {src}")
+    deployment = json.loads((src / "deployment.json").read_bytes())
+    if deployment.get("schema") != "qwen38-standalone-compressed-v1":
+        raise ValueError(f"Unsupported deployment schema: {deployment.get('schema')}")
+    cfg = json.loads((src / "config.json").read_bytes())
+    descriptions = deployment["descriptions"]
+    manifest = deployment["tensors"]
+
+    cache: dict[str, torch.Tensor] = {}
+
+    def load_named(name: str) -> torch.Tensor:
+        if name not in cache:
+            row = manifest[name]
+            with safetensors.safe_open(str(src / row["path"]), framework="pt",
+                                       device="cpu") as f:
+                cache[name] = f.get_tensor(name)
+        return cache[name]
+
+    all_tensors: dict[str, torch.Tensor] = {}
+    quant_layers: dict[str, dict] = {}
+
+    # Coded projections: normalize books->codebooks, codes block-major->row-major,
+    # and synthesize identity coded_block_indices (no reordering, no dense blocks).
+    # The HF key keeps the native `model.language_model.layers.*` prefix so that
+    # vLLM's Qwen3-VL mapper (model.language_model. -> language_model.model.) applies.
+    for mod_path, desc in descriptions.items():
+        parts = mod_path.split(".")
+        li = parts.index("layers")
+        layer_idx = parts[li + 1]
+        layer_meta = quant_layers.setdefault(layer_idx, {})
+        for proj_name, lin in desc["linears"].items():
+            hf_prefix = f"{mod_path}.{proj_name}"
+            if lin["kind"] == "linear":
+                layer_meta[proj_name] = {"mode": "dense"}
+                continue
+            books = load_named(f"{mod_path}.{proj_name}.books")   # [blocks,2,K,8]
+            codes = load_named(f"{mod_path}.{proj_name}.codes")   # [blocks,out,2]
+            scales = load_named(f"{mod_path}.{proj_name}.scales")  # [out]
+            num_coded = books.shape[0]
+            K = books.shape[2]
+            all_tensors[f"{hf_prefix}.codebooks"] = books
+            all_tensors[f"{hf_prefix}.codes"] = codes.permute(1, 0, 2).contiguous()
+            all_tensors[f"{hf_prefix}.scales"] = scales
+            all_tensors[f"{hf_prefix}.coded_block_indices"] = torch.arange(
+                num_coded, dtype=torch.int32)
+            layer_meta[proj_name] = {
+                "mode": "coded",
+                "codebook_size": K,
+                "num_coded_blocks": num_coded,
+                "num_dense_blocks": 0,
+                "basis_type": "identity",
+                "basis_ref": None,
+            }
+            if verbose:
+                print(f"  {mod_path}.{proj_name}: coded K={K} blocks={num_coded}")
+
+    # Everything else (dense weights, norms, conv/SSM params, embed/lm_head,
+    # vision, MTP) is copied under its native key, which already matches the
+    # dense HF checkpoint naming (model.language_model.* / model.visual.* /
+    # lm_head.* / mtp.*).
+    for name in manifest:
+        if name.endswith((".books", ".codes", ".scales")):
+            continue
+        all_tensors[name] = load_named(name)
+
+    quantization_config = {
+        "quant_method": "native_codebook",
+        "block_width": 8,
+        "num_tables": 2,
+        "version": "1.0",
+        "layers": quant_layers,
+    }
+    _write_output(src, dst, cfg, quantization_config, all_tensors, shard_bytes, verbose)
+
+
+# ---------------------------------------------------------------------------
 # Output writer: shard safetensors + config.json + tokenizer files
 # ---------------------------------------------------------------------------
 
@@ -457,6 +547,8 @@ def main() -> None:
 
     if fmt == "tree":
         convert_tree(args.src, args.dst, shard_bytes, args.verbose)
+    elif fmt == "qwen38":
+        convert_qwen38(args.src, args.dst, shard_bytes, args.verbose)
     else:
         convert_layered(args.src, args.dst, shard_bytes, args.verbose)
 

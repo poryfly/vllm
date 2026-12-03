@@ -63,17 +63,20 @@ def _nc_gemv_kernel(
     K: tl.constexpr,
     num_dense_blocks: tl.constexpr,
     has_dense: tl.constexpr,
+    NUM_TABLES: tl.constexpr,
     BLOCK_BLOCKS: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
 ):
-    """One program per output row."""
-    row = tl.program_id(0)
+    """One program per group of GROUP_SIZE output rows (broadcast)."""
+    row0 = tl.program_id(0) * GROUP_SIZE
     b = tl.program_id(1)
     x_ptr = x_ptr + b * in_features
     out_ptr = out_ptr + b * out_features
-    lane = tl.arange(0, 8)  # [8]
+    lane = tl.arange(0, BLOCK_W)  # [BLOCK_W]
 
     # Per-lane accumulator, reduced to a scalar once after the loops.
-    acc = tl.zeros([BLOCK_BLOCKS, 8], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_BLOCKS, BLOCK_W], dtype=tl.float32)
 
     # -- Coded blocks --
     # Process in tiles of BLOCK_BLOCKS coded blocks
@@ -81,62 +84,45 @@ def _nc_gemv_kernel(
         blk_offs = blk_start + tl.arange(0, BLOCK_BLOCKS)
         blk_mask = blk_offs < num_coded_blocks
 
-        # Load code indices for this row: codes[row, blk_offs, 0/1] -> uint8
-        code0 = tl.load(
-            codes_ptr + row * num_coded_blocks * 2 + blk_offs * 2 + 0,
-            mask=blk_mask, other=0,
-        ).to(tl.int32)  # [BLOCK_BLOCKS]
-        code1 = tl.load(
-            codes_ptr + row * num_coded_blocks * 2 + blk_offs * 2 + 1,
-            mask=blk_mask, other=0,
-        ).to(tl.int32)  # [BLOCK_BLOCKS]
-
-        # Load codebook entries: codebooks[blk, t, code, 8-wide]
-        # Pointer arithmetic: codebooks_ptr + blk*2*K*8 + t*K*8 + code*8 + lane
-        book0_ptrs = (
-            codebooks_ptr
-            + blk_offs[:, None] * 2 * K * 8   # [BLOCK_BLOCKS, 1]
-            + 0 * K * 8                        # table 0
-            + code0[:, None] * 8               # [BLOCK_BLOCKS, 1]
-            + lane[None, :]                    # [1, 8]
-        )  # [BLOCK_BLOCKS, 8]
-        book1_ptrs = (
-            codebooks_ptr
-            + blk_offs[:, None] * 2 * K * 8
-            + 1 * K * 8                        # table 1
-            + code1[:, None] * 8
-            + lane[None, :]
-        )  # [BLOCK_BLOCKS, 8]
-
-        w0 = tl.load(book0_ptrs, mask=blk_mask[:, None], other=0.0).to(tl.float32)
-        w1 = tl.load(book1_ptrs, mask=blk_mask[:, None], other=0.0).to(tl.float32)
-        w = w0 + w1  # [BLOCK_BLOCKS, 8] decoded weight block
+        # Load codebook entries: codebooks[blk, t, code, BLOCK_W-wide]
+        code_base = (codes_ptr + row0 * num_coded_blocks * NUM_TABLES
+                     + blk_offs * NUM_TABLES)
+        book = codebooks_ptr + blk_offs[:, None] * NUM_TABLES * K * BLOCK_W
+        w = tl.zeros([BLOCK_BLOCKS, BLOCK_W], dtype=tl.float32)
+        for t in tl.static_range(NUM_TABLES):
+            code_t = tl.load(code_base + t, mask=blk_mask, other=0).to(tl.int32)
+            w += tl.load(
+                book + t * K * BLOCK_W + code_t[:, None] * BLOCK_W + lane[None, :],
+                mask=blk_mask[:, None], other=0.0,
+            ).to(tl.float32)
 
         # Load input slices for each coded block
         # coded_idx[blk] gives the block column index in the full input
         blk_col = tl.load(coded_idx_ptr + blk_offs, mask=blk_mask, other=0).to(tl.int32)
-        # input column offset = blk_col * 8
-        x_ptrs = x_ptr + blk_col[:, None] * 8 + lane[None, :]  # [BLOCK_BLOCKS, 8]
+        # input column offset = blk_col * BLOCK_W
+        x_ptrs = x_ptr + blk_col[:, None] * BLOCK_W + lane[None, :]  # [BLOCK_BLOCKS, BLOCK_W]
         x_slice = tl.load(x_ptrs, mask=blk_mask[:, None], other=0.0).to(tl.float32)
 
         acc = acc + w * x_slice
 
-    # Reduce [BLOCK_BLOCKS, 8] -> scalar once, after all tiles.
+    # Reduce [BLOCK_BLOCKS, BLOCK_W] -> scalar once, after all tiles.
     dot = tl.sum(tl.sum(acc, axis=1), axis=0)
 
-    # -- Dense blocks (optional) --
+    # -- Dense blocks (optional, shared by the group) --
     if has_dense:
         for d in range(0, num_dense_blocks):
             dense_col = tl.load(dense_idx_ptr + d).to(tl.int32)
             dw = tl.load(
-                dense_ptr + row * num_dense_blocks * 8 + d * 8 + lane
+                dense_ptr + row0 * num_dense_blocks * BLOCK_W + d * BLOCK_W + lane
             ).to(tl.float32)
-            xi = tl.load(x_ptr + dense_col * 8 + lane).to(tl.float32)
+            xi = tl.load(x_ptr + dense_col * BLOCK_W + lane).to(tl.float32)
             dot = dot + tl.sum(dw * xi, axis=0)
 
-    # Apply output scale and store a scalar
-    scale = tl.load(scales_ptr + row).to(tl.float32)
-    tl.store(out_ptr + row, (dot * scale).to(tl.bfloat16))
+    # Broadcast the shared dot to GROUP_SIZE rows, applying per-row scale.
+    for i in tl.static_range(GROUP_SIZE):
+        row = row0 + i
+        scale = tl.load(scales_ptr + row).to(tl.float32)
+        tl.store(out_ptr + row, (dot * scale).to(tl.bfloat16))
 
 
 # ---------------------------------------------------------------------------
@@ -191,49 +177,50 @@ def _nc_group_kernel(
     K: tl.constexpr,
     num_dense_blocks: tl.constexpr,
     NUM_SHARDS: tl.constexpr,
+    NUM_TABLES: tl.constexpr,
     SPLIT: tl.constexpr,
     HAS_DENSE: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     BLOCK_BLOCKS: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
 ):
-    """One program per (group row, batch row, split segment)."""
-    row = tl.program_id(0)
+    """One program per (group of GROUP_SIZE rows, batch row, split segment)."""
+    row0 = tl.program_id(0) * GROUP_SIZE
     b = tl.program_id(1)
     sp = tl.program_id(2)
     nb = tl.num_programs(1)
-    shard = _nc_shard_of(row, row_offsets_ptr, NUM_SHARDS)
+    shard = _nc_shard_of(row0, row_offsets_ptr, NUM_SHARDS)
     blk_base = tl.load(blk_bases_ptr + shard)
     x_row = x_ptr + b * in_features
-    lane = tl.arange(0, 8)
+    lane = tl.arange(0, BLOCK_W)
 
     chunk = (num_coded_blocks + SPLIT - 1) // SPLIT
     start = sp * chunk
     stop = tl.minimum(start + chunk, num_coded_blocks)
 
-    acc = tl.zeros([BLOCK_BLOCKS, 8], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_BLOCKS, BLOCK_W], dtype=tl.float32)
     for blk_start in range(start, stop, BLOCK_BLOCKS):
         blk_offs = blk_start + tl.arange(0, BLOCK_BLOCKS)
         blk_mask = blk_offs < stop
-        code_base = codes_ptr + row.to(tl.int64) * num_coded_blocks * 2 + blk_offs * 2
-        code0 = tl.load(code_base, mask=blk_mask, other=0).to(tl.int32)
-        code1 = tl.load(code_base + 1, mask=blk_mask, other=0).to(tl.int32)
-        book = codebooks_ptr + (blk_base + blk_offs)[:, None] * 2 * K * 8
-        w0 = tl.load(
-            book + code0[:, None] * 8 + lane[None, :],
-            mask=blk_mask[:, None], other=0.0,
-        ).to(tl.float32)
-        w1 = tl.load(
-            book + K * 8 + code1[:, None] * 8 + lane[None, :],
-            mask=blk_mask[:, None], other=0.0,
-        ).to(tl.float32)
+        code_base = (codes_ptr + row0.to(tl.int64) * num_coded_blocks * NUM_TABLES
+                     + blk_offs * NUM_TABLES)
+        book = codebooks_ptr + (blk_base + blk_offs)[:, None] * NUM_TABLES * K * BLOCK_W
+        w_sum = tl.zeros([BLOCK_BLOCKS, BLOCK_W], dtype=tl.float32)
+        for t in tl.static_range(NUM_TABLES):
+            code_t = tl.load(code_base + t, mask=blk_mask, other=0).to(tl.int32)
+            w_sum += tl.load(
+                book + t * K * BLOCK_W + code_t[:, None] * BLOCK_W + lane[None, :],
+                mask=blk_mask[:, None], other=0.0,
+            ).to(tl.float32)
         blk_col = tl.load(
             coded_idx_ptr + blk_base + blk_offs, mask=blk_mask, other=0
         ).to(tl.int32)
         xs = tl.load(
-            x_row + blk_col[:, None] * 8 + lane[None, :],
+            x_row + blk_col[:, None] * BLOCK_W + lane[None, :],
             mask=blk_mask[:, None], other=0.0,
         ).to(tl.float32)
-        acc = acc + (w0 + w1) * xs
+        acc = acc + w_sum * xs
 
     dot = tl.sum(tl.sum(acc, axis=1), axis=0)
 
@@ -243,17 +230,21 @@ def _nc_group_kernel(
             for d in range(0, num_dense_blocks):
                 dcol = tl.load(dense_idx_ptr + dense_base + d).to(tl.int32)
                 dw = tl.load(
-                    dense_ptr + row.to(tl.int64) * num_dense_blocks * 8 + d * 8 + lane
+                    dense_ptr + row0.to(tl.int64) * num_dense_blocks * BLOCK_W
+                    + d * BLOCK_W + lane
                 ).to(tl.float32)
-                xi = tl.load(x_row + dcol * 8 + lane).to(tl.float32)
+                xi = tl.load(x_row + dcol * BLOCK_W + lane).to(tl.float32)
                 dot = dot + tl.sum(dw * xi, axis=0)
-        res = dot * tl.load(scales_ptr + row).to(tl.float32)
-        col = tl.load(col_starts_ptr + shard) + (row - tl.load(row_offsets_ptr + shard))
-        if HAS_BIAS:
-            res = res + tl.load(bias_ptr + col).to(tl.float32)
-        tl.store(out_ptr + b * total_out + col, res.to(tl.bfloat16))
+        # Broadcast the shared dot to GROUP_SIZE rows with per-row scale/col.
+        for i in tl.static_range(GROUP_SIZE):
+            row = row0 + i
+            res = dot * tl.load(scales_ptr + row).to(tl.float32)
+            col = tl.load(col_starts_ptr + shard) + (row - tl.load(row_offsets_ptr + shard))
+            if HAS_BIAS:
+                res = res + tl.load(bias_ptr + col).to(tl.float32)
+            tl.store(out_ptr + b * total_out + col, res.to(tl.bfloat16))
     else:
-        tl.store(scratch_ptr + (sp * nb + b) * total_rows + row, dot)
+        tl.store(scratch_ptr + (sp * nb + b) * total_rows + row0, dot)
 
 
 @triton.jit
@@ -276,13 +267,14 @@ def _nc_reduce_kernel(
     SPLIT: tl.constexpr,
     HAS_DENSE: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    BLOCK_W: tl.constexpr,
 ):
     """Sum splits in fixed order, add retained dense blocks once, scale, store."""
     row = tl.program_id(0)
     b = tl.program_id(1)
     nb = tl.num_programs(1)
     shard = _nc_shard_of(row, row_offsets_ptr, NUM_SHARDS)
-    lane = tl.arange(0, 8)
+    lane = tl.arange(0, BLOCK_W)
 
     dot = tl.load(scratch_ptr + b * total_rows + row)
     for sp in tl.static_range(1, SPLIT):
@@ -294,9 +286,10 @@ def _nc_reduce_kernel(
         for d in range(0, num_dense_blocks):
             dcol = tl.load(dense_idx_ptr + dense_base + d).to(tl.int32)
             dw = tl.load(
-                dense_ptr + row.to(tl.int64) * num_dense_blocks * 8 + d * 8 + lane
+                dense_ptr + row.to(tl.int64) * num_dense_blocks * BLOCK_W
+                + d * BLOCK_W + lane
             ).to(tl.float32)
-            xi = tl.load(x_row + dcol * 8 + lane).to(tl.float32)
+            xi = tl.load(x_row + dcol * BLOCK_W + lane).to(tl.float32)
             dot = dot + tl.sum(dw * xi, axis=0)
 
     res = dot * tl.load(scales_ptr + row).to(tl.float32)
@@ -375,6 +368,7 @@ def native_codebook_gemv(
     basis_vectors: torch.Tensor | None,  # [R, in_features] bf16
     basis_type: str = "dct",
     basis_factor: torch.Tensor | None = None,  # precomputed T for the reflection chain
+    group_size: int = 1,                       # rows sharing one codeword gather
 ) -> torch.Tensor:
     """Fused native codebook GEMV.
 
@@ -387,6 +381,7 @@ def native_codebook_gemv(
     out_features = codes.shape[0]
     num_coded_blocks = codes.shape[1]
     K = codebooks.shape[2]
+    block_width = codebooks.shape[3]
     num_dense = dense_block_indices.shape[0] if dense_block_indices is not None else 0
     has_dense = num_dense > 0
 
@@ -420,7 +415,8 @@ def native_codebook_gemv(
 
     # Fixed schedule: no autotuner dispatch on the decode hot path.
     block_blocks = 64 if num_coded_blocks >= 64 else 32
-    grid = (out_features, batch)
+    num_groups = out_features // group_size
+    grid = (num_groups, batch)
     _nc_gemv_kernel[grid](
         x_t,
         codes,
@@ -437,7 +433,10 @@ def native_codebook_gemv(
         K,
         num_dense,
         has_dense,
+        NUM_TABLES=codebooks.shape[1],
         BLOCK_BLOCKS=block_blocks,
+        BLOCK_W=block_width,
+        GROUP_SIZE=group_size,
         num_warps=4,
         num_stages=2,
     )
@@ -467,6 +466,7 @@ def native_codebook_group_gemv(
     group: dict,
     out: torch.Tensor,
     split: int | None = None,
+    group_size: int = 1,
 ) -> None:
     """Fused GEMV for one launch group; writes its columns of `out` in place.
 
@@ -481,7 +481,10 @@ def native_codebook_group_gemv(
     num_coded = group['num_coded_blocks']
     num_dense = group['num_dense_blocks']
     has_dense = group['has_dense']
-    if batch > 1:
+    block_width = group['codebooks'].shape[3]
+    if group_size > 1:
+        split = 1  # group-broadcast reduces the grid; disable split-K
+    elif batch > 1:
         split = 1
     elif split is None:
         split = pick_split(num_coded, batch)
@@ -498,7 +501,7 @@ def native_codebook_group_gemv(
     block_blocks = 64 if chunk >= 64 else 32
     total_out = out.shape[1]
 
-    _nc_group_kernel[(total_rows, batch, split)](
+    _nc_group_kernel[(total_rows // group_size, batch, split)](
         x,
         group['codes'],
         group['codebooks'],
@@ -520,10 +523,13 @@ def native_codebook_group_gemv(
         K=group['K'],
         num_dense_blocks=num_dense,
         NUM_SHARDS=group['num_shards'],
+        NUM_TABLES=group['codebooks'].shape[1],
         SPLIT=split,
         HAS_DENSE=has_dense,
         HAS_BIAS=False,
         BLOCK_BLOCKS=block_blocks,
+        BLOCK_W=block_width,
+        GROUP_SIZE=group_size,
         num_warps=4,
         num_stages=2,
     )
@@ -547,6 +553,7 @@ def native_codebook_group_gemv(
             SPLIT=split,
             HAS_DENSE=has_dense,
             HAS_BIAS=False,
+            BLOCK_W=block_width,
             num_warps=1,
         )
 
@@ -558,6 +565,7 @@ def native_codebook_fused_forward(
     dense_shards: list,
     total_out: int,
     enable_split: bool = True,
+    group_size: int = 1,
 ) -> torch.Tensor:
     """Run all launch groups and dense shards of one fused layer.
 
@@ -576,7 +584,8 @@ def native_codebook_fused_forward(
     out = torch.empty(batch, total_out, device=x2d.device, dtype=torch.bfloat16)
     xt = x_t.contiguous()
     for g in groups:
-        native_codebook_group_gemv(xt, g, out, None if enable_split else 1)
+        native_codebook_group_gemv(xt, g, out, None if enable_split else 1,
+                                   group_size=group_size)
     for w, c0, c1 in dense_shards:
         if batch == 1:
             torch.mm(x2d, w.t(), out=out[:, c0:c1])

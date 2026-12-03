@@ -35,9 +35,10 @@ _BASIS_REFLECTIONS = 64
 _MAX_TRITON_BATCH = 16
 _TRITON_FALLBACK_WARNED = False
 
-# Runtime toggles for v3 optimizations (both default enabled; set env to "0" to disable).
+# Runtime toggles for the v3 optimizations (default enabled; set env to "0" to disable).
 _ENABLE_MERGED_LAUNCH = os.environ.get("VLLM_NC_MERGED_LAUNCH", "1") != "0"
 _ENABLE_SPLIT_K = os.environ.get("VLLM_NC_SPLIT_K", "1") != "0"
+_GROUP_SIZE = int(os.environ.get("VLLM_NC_GROUP_SIZE", "1"))
 
 
 def _warn_triton_fallback(exc: Exception) -> None:
@@ -65,6 +66,17 @@ def _default_copy_loader(param: torch.Tensor, loaded_weight: torch.Tensor,
 _FUSED_PROJS: dict[str, list[str]] = {
     "qkv_proj": ["q", "k", "v"],
     "gate_up_proj": ["gate", "up"],
+    "in_proj_qkvz": ["in_proj_qkv", "in_proj_z"],
+    "in_proj_ba": ["in_proj_b", "in_proj_a"],
+}
+
+# Maps a fused layer's shard to the output-segment indices it spans. Only
+# needed when one checkpoint tensor covers several merged output segments.
+# Qwen3.5's in_proj_qkvz is merged with output_sizes [k, k, v, v], while the
+# checkpoint stores in_proj_qkv (q+k+v = segments 0,1,2) and in_proj_z (v =
+# segment 3) as two separate tensors.
+_FUSED_SHARD_SEGMENTS: dict[str, tuple[tuple[int, ...], ...]] = {
+    "in_proj_qkvz": ((0, 1, 2), (3,)),
 }
 
 # Maps sub-projection names to their HF checkpoint names
@@ -72,6 +84,8 @@ _HF_PROJ_NAME: dict[str, str] = {
     "q": "q_proj", "k": "k_proj", "v": "v_proj",
     "gate": "gate_proj", "up": "up_proj",
     "o": "o_proj", "down": "down_proj",
+    "in_proj_qkv": "in_proj_qkv", "in_proj_z": "in_proj_z",
+    "in_proj_b": "in_proj_b", "in_proj_a": "in_proj_a",
 }
 
 _CODED_SUFFIXES = (
@@ -143,16 +157,25 @@ class NativeCodebookConfig(QuantizationConfig):
         # Remap per-sub-projection keys from HF checkpoint into fused layer params.
         # e.g. self_attn.q_proj.codes -> self_attn.qkv_proj.q_codes
         substr_map: dict[str, str | None] = {}
+        stacked_map: dict[str, tuple[str, list[int] | None]] = {}
 
         for shard in ("q", "k", "v"):
-            hf = f"self_attn.{shard}_proj."
-            vllm = f"self_attn.qkv_proj.{shard}_"
-            substr_map[hf] = vllm
-
+            substr_map[f"self_attn.{shard}_proj."] = f"self_attn.qkv_proj.{shard}_"
         for shard in ("gate", "up"):
-            hf = f"mlp.{shard}_proj."
-            vllm = f"mlp.gate_up_proj.{shard}_"
-            substr_map[hf] = vllm
+            substr_map[f"mlp.{shard}_proj."] = f"mlp.gate_up_proj.{shard}_"
+
+        # Qwen3.5 GDN fused projections (linear_attn). The model's own
+        # hf_to_vllm_mapper fuses these via orig_to_new_stacked with shard ids;
+        # override that stacked mapping with a no-op (same key, no shard) and
+        # map the per-sub-projection dot suffix into per-shard param prefixes.
+        for shard in ("in_proj_qkv", "in_proj_z"):
+            substr_map[f"linear_attn.{shard}."] = (
+                f"linear_attn.in_proj_qkvz.{shard}_")
+            stacked_map[f".{shard}"] = (f".{shard}", None)
+        for shard in ("in_proj_b", "in_proj_a"):
+            substr_map[f"linear_attn.{shard}."] = (
+                f"linear_attn.in_proj_ba.{shard}_")
+            stacked_map[f".{shard}"] = (f".{shard}", None)
 
         # Remap basis vectors stored separately into the first fused layer
         # for each group: native_codebook_basis.{group} -> {scope}.{layer}.basis_vectors
@@ -161,7 +184,8 @@ class NativeCodebookConfig(QuantizationConfig):
         substr_map["native_codebook_basis.gate_up"] = "mlp.gate_up_proj.basis_vectors"
         substr_map["native_codebook_basis.down"] = "mlp.down_proj.basis_vectors"
 
-        return WeightsMapper(orig_to_new_substr=substr_map)
+        return WeightsMapper(
+            orig_to_new_substr=substr_map, orig_to_new_stacked=stacked_map)
 
 
 class NativeCodebookLinearMethod(QuantizeMethodBase):
@@ -278,12 +302,24 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
         """Register weights for a fused projection (qkv_proj, gate_up_proj)."""
         shard_meta_list = self._fused_shard_meta(prefix)
         shards = _FUSED_PROJS[fused_name]
+        segment_map = _FUSED_SHARD_SEGMENTS.get(fused_name)
+
+        # Per-shard output size = sum of the merged output segments each shard
+        # spans. Default is one segment per shard (shard i -> segment i); the
+        # GDN in_proj_qkvz shard spans three segments (q+k+v).
+        shard_sizes: list[int] = []
+        for i in range(len(shards)):
+            segs = segment_map[i] if segment_map is not None else (i,)
+            shard_sizes.append(
+                sum(output_partition_sizes[j] for j in segs
+                    if j < len(output_partition_sizes))
+            )
 
         # Always register per-shard params, even when every shard is dense, so
         # checkpoint keys like q_proj.weight -> qkv_proj.q_weight resolve.
         for i, (shard, proj_meta) in enumerate(shard_meta_list):
             mode = proj_meta.get("mode", "dense")
-            out_shard = output_partition_sizes[i] if i < len(output_partition_sizes) else 0
+            out_shard = shard_sizes[i]
             if mode == "dense":
                 in_dim = (layer.input_size_per_partition
                           if hasattr(layer, "input_size_per_partition")
@@ -306,8 +342,8 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
         )
         layer._nc_shard_names = shards
         layer._nc_shard_meta = dict(shard_meta_list)
-        layer._nc_output_partition_sizes = list(output_partition_sizes)
-        layer._nc_total_out = sum(output_partition_sizes)
+        layer._nc_output_partition_sizes = shard_sizes
+        layer._nc_total_out = sum(shard_sizes)
 
     def _register_basis(
         self,
@@ -349,6 +385,15 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
         K = proj_meta.get("codebook_size", 256)
         num_coded = proj_meta.get("num_coded_blocks", 0)
         num_dense = proj_meta.get("num_dense_blocks", 0)
+        block_width = self.quant_config.block_width
+        num_tables = self.quant_config.num_tables
+        # Index width follows the codebook size; uint8 only covers K <= 256.
+        if K <= 256:
+            code_dtype = torch.uint8
+        elif K <= 32768:
+            code_dtype = torch.int16
+        else:
+            code_dtype = torch.int32
         wl = extra_weight_attrs.get("weight_loader", _default_copy_loader)
 
         def _param(data: torch.Tensor) -> nn.Parameter:
@@ -357,8 +402,10 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
             p.weight_loader = wl  # type: ignore[attr-defined]
             return p
 
-        codes = _param(torch.empty(out_rows, num_coded, 2, dtype=torch.uint8))
-        codebooks = _param(torch.empty(num_coded, 2, K, 8, dtype=params_dtype))
+        codes = _param(torch.empty(out_rows, num_coded, num_tables, dtype=code_dtype))
+        codebooks = _param(
+            torch.empty(num_coded, num_tables, K, block_width, dtype=params_dtype)
+        )
         scales = _param(torch.empty(out_rows, dtype=params_dtype))
         coded_idx = _param(torch.empty(num_coded, dtype=torch.int32))
 
@@ -368,7 +415,7 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
         layer.register_parameter(f"{name_prefix}coded_block_indices", coded_idx)
 
         if num_dense > 0:
-            dense_vals = _param(torch.empty(out_rows, num_dense * 8, dtype=params_dtype))
+            dense_vals = _param(torch.empty(out_rows, num_dense * block_width, dtype=params_dtype))
             dense_idx = _param(torch.empty(num_dense, dtype=torch.int32))
             layer.register_parameter(f"{name_prefix}dense_values", dense_vals)
             layer.register_parameter(f"{name_prefix}dense_block_indices", dense_idx)
@@ -608,51 +655,49 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
         basis_vectors = getattr(layer, "_basis_vectors", None)
         basis_type = getattr(layer, "_basis_type", "dct") if basis_vectors is not None else None
 
-        # Fused Triton path for decode-sized batches; the reconstruction path
-        # is used for prefill, where it amortises better (see _MAX_TRITON_BATCH).
         x2d = x.reshape(-1, x.shape[-1])
         batch = x2d.shape[0]
-        use_triton = (batch <= _MAX_TRITON_BATCH
-                      and x2d.device.type == "cuda"
-                      and not getattr(layer, "_force_pt_path", False))
+        on_cuda = (x2d.device.type == "cuda"
+                   and not getattr(layer, "_force_pt_path", False))
+        group = getattr(layer, "_nc_standalone_group", None)
 
-        if use_triton and _ENABLE_SPLIT_K and hasattr(layer, "_nc_standalone_group"):
-            try:
-                from .native_codebook_triton import (
-                    apply_basis_q_batched,
-                    native_codebook_group_gemv,
-                )
+        if on_cuda and group is not None:
+            from .native_codebook_triton import apply_basis_q_batched
+            if basis_vectors is not None:
+                xt = apply_basis_q_batched(
+                    x2d, basis_vectors, basis_type or "dct",
+                    getattr(layer, "_basis_factor", None),
+                ).to(x2d.dtype)
+            else:
+                xt = x2d
 
-                group = layer._nc_standalone_group
-                if basis_vectors is not None:
-                    xt = apply_basis_q_batched(
-                        x2d, basis_vectors, basis_type or "dct",
-                        getattr(layer, "_basis_factor", None),
-                    ).to(torch.bfloat16)
-                else:
-                    xt = x2d
-                out = torch.empty(
-                    batch, group["total_rows"], device=x2d.device,
-                    dtype=torch.bfloat16,
-                )
-                native_codebook_group_gemv(xt.contiguous(), group, out)
-                out = out.reshape(*x.shape[:-1], -1)
-                if bias is not None:
-                    out = out + bias
-                return out
-            except Exception as e:
-                _warn_triton_fallback(e)
-                use_triton = False
-
-        if use_triton:
-            try:
-                out = _triton_apply(layer, "", x2d, basis_vectors, basis_type)
-                out = out.reshape(*x.shape[:-1], -1)
-                if bias is not None:
-                    out = out + bias
-                return out
-            except Exception as e:
-                _warn_triton_fallback(e)
+            if batch <= _MAX_TRITON_BATCH and _ENABLE_SPLIT_K:
+                try:
+                    from .native_codebook_triton import (
+                        native_codebook_group_gemv,
+                    )
+                    out = torch.empty(
+                        batch, group["total_rows"], device=x2d.device,
+                        dtype=torch.bfloat16,
+                    )
+                    native_codebook_group_gemv(
+                        xt.contiguous(), group, out, group_size=_GROUP_SIZE,
+                    )
+                    out = out.reshape(*x.shape[:-1], -1)
+                    if bias is not None:
+                        out = out + bias
+                    return out
+                except Exception as e:
+                    _warn_triton_fallback(e)
+            if batch <= _MAX_TRITON_BATCH:
+                try:
+                    out = _triton_apply(layer, "", xt, None, None)
+                    out = out.reshape(*x.shape[:-1], -1)
+                    if bias is not None:
+                        out = out + bias
+                    return out
+                except Exception as e:
+                    _warn_triton_fallback(e)
 
         w = _reconstruct_weight(layer, "", basis_vectors, basis_type, x.dtype)
         return torch.nn.functional.linear(x, w, bias)
@@ -666,14 +711,14 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
 
         x2d = x.reshape(-1, x.shape[-1])
         batch = x2d.shape[0]
-        use_triton = (batch <= _MAX_TRITON_BATCH
-                      and x2d.device.type == "cuda"
-                      and not getattr(layer, "_force_pt_path", False))
+        on_cuda = (x2d.device.type == "cuda"
+                   and not getattr(layer, "_force_pt_path", False))
+        groups = getattr(layer, "_nc_groups", None)
 
         # Apply Q transform to x once — shared across sub-projections in this layer
         if basis_vectors is not None:
             factor = getattr(layer, "_basis_factor", None)
-            if use_triton:
+            if on_cuda:
                 from .native_codebook_triton import apply_basis_q_batched
                 x_transformed = apply_basis_q_batched(
                     x2d, basis_vectors, basis_type or "dct", factor
@@ -685,25 +730,45 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
         else:
             x_transformed = x2d
 
-        if use_triton and _ENABLE_MERGED_LAUNCH and hasattr(layer, "_nc_groups"):
-            try:
-                from .native_codebook_triton import native_codebook_fused_forward
+        dense = [
+            (getattr(layer, f"{n}_weight"), c0, c1)
+            for n, c0, c1 in getattr(layer, "_nc_dense_shards", [])
+        ]
 
-                dense = [
-                    (getattr(layer, f"{n}_weight"), c0, c1)
-                    for n, c0, c1 in layer._nc_dense_shards
-                ]
-                out = native_codebook_fused_forward(
-                    x2d, x_transformed, layer._nc_groups, dense,
-                    layer._nc_total_out, _ENABLE_SPLIT_K,
-                )
-                out = out.reshape(*x.shape[:-1], out.shape[-1])
-                if bias is not None:
-                    out = out + bias
-                return out
-            except Exception as e:
-                _warn_triton_fallback(e)
-                use_triton = False
+        if on_cuda and groups is not None:
+            if batch <= _MAX_TRITON_BATCH and _ENABLE_MERGED_LAUNCH:
+                try:
+                    from .native_codebook_triton import (
+                        native_codebook_fused_forward,
+                    )
+                    out = native_codebook_fused_forward(
+                        x2d, x_transformed, groups, dense,
+                        layer._nc_total_out, _ENABLE_SPLIT_K,
+                        group_size=_GROUP_SIZE,
+                    )
+                    out = out.reshape(*x.shape[:-1], out.shape[-1])
+                    if bias is not None:
+                        out = out + bias
+                    return out
+                except Exception as e:
+                    _warn_triton_fallback(e)
+            if batch <= _MAX_TRITON_BATCH:
+                try:
+                    parts = []
+                    for shard in shards:
+                        if hasattr(layer, f"{shard}_weight"):
+                            parts.append(torch.nn.functional.linear(
+                                x2d, getattr(layer, f"{shard}_weight")))
+                        else:
+                            parts.append(_triton_apply(
+                                layer, f"{shard}_", x_transformed, None, None))
+                    out = torch.cat(parts, dim=-1)
+                    out = out.reshape(*x.shape[:-1], out.shape[-1])
+                    if bias is not None:
+                        out = out + bias
+                    return out
+                except Exception as e:
+                    _warn_triton_fallback(e)
 
         parts = []
         for shard in shards:
@@ -711,14 +776,6 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
                 w = getattr(layer, f"{shard}_weight")
                 parts.append(torch.nn.functional.linear(x2d, w))
             else:
-                if use_triton:
-                    try:
-                        out_shard = _triton_apply(layer, f"{shard}_", x_transformed,
-                                                  None, None)  # basis already applied
-                        parts.append(out_shard)
-                        continue
-                    except Exception as e:
-                        _warn_triton_fallback(e)
                 w = _reconstruct_weight(layer, f"{shard}_", None, None, x.dtype)
                 parts.append(torch.nn.functional.linear(x_transformed, w))
 
@@ -761,6 +818,7 @@ def _triton_apply(
         basis_vectors,
         basis_type or "identity",
         getattr(layer, "_basis_factor", None),
+        group_size=_GROUP_SIZE,
     )
 
 
@@ -780,27 +838,32 @@ def _reconstruct_weight(
     codebooks = getattr(layer, f"{name_prefix}codebooks")
     scales = getattr(layer, f"{name_prefix}scales").float()
 
-    out_features, num_coded_blocks, _ = codes.shape
+    out_features, num_coded_blocks, num_tables = codes.shape
+    block_width = codebooks.shape[3]
     block_idx = torch.arange(num_coded_blocks, device=codes.device)
 
-    t0 = codebooks[block_idx, 0]  # [num_coded, K, 8]
-    t1 = codebooks[block_idx, 1]
-    decoded = t0[block_idx, codes[:, :, 0]].float() + t1[block_idx, codes[:, :, 1]].float()
-    # decoded: [out, num_coded, 8]
+    # Sum one table lookup per table. Each table's entry set is selected by its
+    # own index, so a T-table codebook decodes to sum_t T_t[code_t].
+    decoded = torch.zeros(out_features, num_coded_blocks, block_width,
+                          dtype=torch.float32, device=codes.device)
+    for t in range(num_tables):
+        table_t = codebooks[block_idx, t]      # [num_coded, K, block_width]
+        decoded += table_t[block_idx, codes[:, :, t]].float()
+    # decoded: [out, num_coded, block_width]
 
     dense_vals_param = getattr(layer, f"{name_prefix}dense_values", None)
     if dense_vals_param is not None:
         coded_indices = getattr(layer, f"{name_prefix}coded_block_indices").tolist()
         dense_indices = getattr(layer, f"{name_prefix}dense_block_indices").tolist()
         total_blocks = len(coded_indices) + len(dense_indices)
-        in_dim = total_blocks * 8
+        in_dim = total_blocks * block_width
         coefficients = torch.zeros(out_features, in_dim, dtype=torch.float32,
                                    device=codes.device)
         for i, blk_idx in enumerate(coded_indices):
-            coefficients[:, blk_idx * 8:(blk_idx + 1) * 8] = decoded[:, i, :]
+            coefficients[:, blk_idx * block_width:(blk_idx + 1) * block_width] = decoded[:, i, :]
         dv = dense_vals_param.float()
         for i, blk_idx in enumerate(dense_indices):
-            coefficients[:, blk_idx * 8:(blk_idx + 1) * 8] = dv[:, i * 8:(i + 1) * 8]
+            coefficients[:, blk_idx * block_width:(blk_idx + 1) * block_width] = dv[:, i * block_width:(i + 1) * block_width]
     else:
         coefficients = decoded.reshape(out_features, -1)
 

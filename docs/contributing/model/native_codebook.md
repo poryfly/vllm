@@ -1,18 +1,17 @@
 # Native Codebook Quantization (`native_codebook`)
 
 This document covers the `native_codebook` quantization method for Qwen3
-additive codebook models (0.6B and 32B). It explains the checkpoint structure,
-the conversion tool, and how to run and debug inference in vLLM.
-
-For what each version changed and how it performs against the dense BF16
-baseline, see [`native_codebook_versions.md`](native_codebook_versions.md).
+additive codebook models (0.6B, 32B, and Qwen3.8-27B). It explains the
+checkpoint structure, the conversion tool, and how to run and debug inference
+in vLLM.
 
 ## Overview
 
 Qwen3 native codebook models use 8-wide block additive quantization:
 each input group of 8 columns is encoded as a sum of two codebook entries
 (dual-table design). The 32B model additionally applies a DCT-II and a chain
-of Householder reflections to the input activations before the GEMV.
+of Householder reflections to the input activations before the GEMV; the
+0.6B and Qwen3.8-27B models use the identity basis (no transform).
 
 The workflow is:
 
@@ -73,6 +72,26 @@ Householder basis vectors are stored at:
 Dense projections use the standard `model.layers.{i}.{scope}.{proj}.weight`
 key.
 
+### Qwen3.5 GDN fused projections
+
+Qwen3.8-27B is a Qwen3.5 hybrid model, so the checkpoint uses both the standard
+full-attention/MLP projections and the GDN linear-attention projections. The
+coded projections map onto vLLM's fused layers as follows:
+
+| Checkpoint scope | Sub-projection | vLLM fused layer |
+|---|---|---|
+| `self_attn` | `q_proj`, `k_proj`, `v_proj` | `qkv_proj` |
+| `self_attn` | `o_proj` | `o_proj` (standalone) |
+| `mlp` | `gate_proj`, `up_proj` | `gate_up_proj` |
+| `mlp` | `down_proj` | `down_proj` (standalone) |
+| `linear_attn` | `in_proj_qkv`, `in_proj_z` | `in_proj_qkvz` |
+| `linear_attn` | `in_proj_b`, `in_proj_a` | `in_proj_ba` (dense) |
+
+The checkpoint weight mapper rewrites `linear_attn.in_proj_qkv.*` into
+`linear_attn.in_proj_qkvz.in_proj_qkv_*` (and likewise for `in_proj_z`,
+`in_proj_b`, `in_proj_a`), and overrides the model's own GDN stacked-fusion
+mapper so the per-sub-projection coded params load without re-sharding.
+
 ## Conversion tool
 
 ```bash
@@ -91,8 +110,34 @@ python tools/native_codebook/convert_to_hf_safetensors.py \
   --verbose
 ```
 
-The converter auto-detects source format (`tree` for 0.6B, `layered` for 32B).
-The 32B conversion streams one layer at a time to avoid OOM.
+```bash
+python tools/native_codebook/convert_to_hf_safetensors.py \
+  --src models/qwen3.8-27b-native-public \
+  --dst models/qwen3.8-27b-native-codebook-hf \
+  --shard-gb 4 \
+  --verbose
+```
+
+The converter auto-detects source format (`tree` for 0.6B, `layered` for 32B,
+`qwen38` for Qwen3.8-27B). The 32B conversion streams one layer at a time to
+avoid OOM.
+
+### Qwen3.8-27B source format
+
+Qwen3.8-27B stores every tensor as a separate safetensors file and describes
+them in a `deployment.json` with schema `qwen38-standalone-compressed-v1`:
+
+- `descriptions` maps each module path (e.g.
+  `model.language_model.layers.0.mlp`) to its `linears`, where each linear is
+  either `kind: "code"` (stored as `.books` / `.codes` / `.scales`) or
+  `kind: "linear"` (a dense `.weight`).
+- Coded tensors use block-major layout: `books [blocks,2,K,8]`,
+  `codes [blocks,out,2]`, `scales [out]`. The converter renames `.books` to
+  `.codebooks`, transposes `codes` to row-major `[out,blocks,2]`, and
+  synthesizes identity `coded_block_indices` (27B has no block reordering or
+  mixed dense blocks). All projections use `basis_type: "identity"`.
+- Language-model tensors are normalized from the `model.language_model.` prefix
+  to `model.`; vision, `lm_head`, and MTP tensors are copied unchanged.
 
 ## Numerical verification
 

@@ -372,6 +372,81 @@ def verify_layered(src: Path, dst: Path, layers: list[int] | None,
 
 
 # ---------------------------------------------------------------------------
+# Qwen3.8-27B verification
+# ---------------------------------------------------------------------------
+
+def _decode_native_qwen38(books: torch.Tensor, codes: torch.Tensor,
+                          scales: torch.Tensor) -> torch.Tensor:
+    """Reconstruct a weight from native block-major tensors.
+
+    books  [blocks,2,K,8]  bf16
+    codes  [blocks,out,2]  uint8 (block-major)
+    scales [out]           bf16
+    """
+    blocks = books.shape[0]
+    out = codes.shape[1]
+    bidx = torch.arange(blocks)
+    t0 = books[bidx, 0].float()  # [blocks,K,8]
+    t1 = books[bidx, 1].float()
+    codes_row = codes.permute(1, 0, 2).contiguous().long()  # [out,blocks,2]
+    decoded = t0[bidx, codes_row[:, :, 0]].float() + t1[bidx, codes_row[:, :, 1]].float()
+    return (decoded.reshape(out, -1) * scales.float()[:, None]).bfloat16()
+
+
+def verify_qwen38(src: Path, dst: Path, layers: list[int] | None,
+                  verbose: bool) -> tuple[int, int]:
+    deployment = json.loads((src / "deployment.json").read_bytes())
+    descriptions = deployment["descriptions"]
+    manifest = deployment["tensors"]
+
+    cache: dict[str, torch.Tensor] = {}
+
+    def load_named(name: str) -> torch.Tensor:
+        if name not in cache:
+            row = manifest[name]
+            with safetensors.safe_open(str(src / row["path"]), framework="pt",
+                                       device="cpu") as f:
+                cache[name] = f.get_tensor(name)
+        return cache[name]
+
+    print(f"[27B] Loading HF output …")
+    hf = _load_hf_tensors(dst)
+
+    passed = failed = 0
+    for mod_path, desc in descriptions.items():
+        parts = mod_path.split(".")
+        li = parts.index("layers")
+        layer_idx = int(parts[li + 1])
+        if layers is not None and layer_idx not in layers:
+            continue
+        scope = parts[li + 2]
+        for proj_name, lin in desc["linears"].items():
+            hf_prefix = f"{mod_path}.{proj_name}"
+            if lin["kind"] == "linear":
+                native_w = load_named(f"{mod_path}.{proj_name}.weight")
+                hf_w = hf.get(f"{hf_prefix}.weight")
+                if hf_w is None:
+                    continue
+            else:
+                books = load_named(f"{mod_path}.{proj_name}.books")
+                codes = load_named(f"{mod_path}.{proj_name}.codes")
+                scales = load_named(f"{mod_path}.{proj_name}.scales")
+                native_w = _decode_native_qwen38(books, codes, scales)
+                hf_w = _decode_coded_hf(hf, hf_prefix)
+
+            err = (hf_w.float() - native_w.float()).abs().max().item()
+            if err == 0.0:
+                passed += 1
+                if verbose:
+                    print(f"  PASS {hf_prefix}  err=0")
+            else:
+                failed += 1
+                print(f"  FAIL {hf_prefix}  max_err={err:.2e}")
+
+    return passed, failed
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -391,7 +466,12 @@ def main() -> None:
     if (args.src / "tree.json").exists():
         passed, failed = verify_tree(args.src, args.dst, layers, args.verbose)
     else:
-        passed, failed = verify_layered(args.src, args.dst, layers, args.verbose)
+        dep = args.src / "deployment.json"
+        schema = json.loads(dep.read_bytes()).get("schema") if dep.exists() else None
+        if schema == "qwen38-standalone-compressed-v1":
+            passed, failed = verify_qwen38(args.src, args.dst, layers, args.verbose)
+        else:
+            passed, failed = verify_layered(args.src, args.dst, layers, args.verbose)
 
     total = passed + failed
     print(f"\n{'='*50}")
