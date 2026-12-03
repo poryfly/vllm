@@ -53,6 +53,10 @@ def parse_args():
     p.add_argument("--num-prompts", type=int, default=3,
                    help="logits/generate: number of synthetic prompts")
     p.add_argument("--input-len", type=int, default=512)
+    p.add_argument("--prompt-kind", choices=["text", "random"], default="text",
+                   help="text = real prompts from the tokenizer (sharper "
+                        "distribution, meaningful agreement); random = "
+                        "synthetic ids, only for determinism checks")
     p.add_argument("--top-k", type=int, default=20,
                    help="prompt_logprobs depth")
     p.add_argument("--gen-tokens", type=int, default=64)
@@ -269,14 +273,82 @@ def phase_original(original: Path, dense: Path) -> bool:
     return ok
 
 
-def make_prompts(count: int, length: int) -> list[list[int]]:
+TEXT_PROMPTS = [
+    "The committee met on Tuesday to review the annual budget. Several "
+    "members raised concerns about the rising cost of maintenance, while "
+    "others argued that deferring repairs would be more expensive later. "
+    "After two hours of discussion, they agreed to fund the roof replacement "
+    "and to revisit the parking proposal at the next meeting. The chair "
+    "thanked everyone for attending and reminded them to submit receipts.",
+    "中国的首都是北京，拥有三千多年的建城史。早在元代，这里就成为全国的政治中心。"
+    "明清两代在北京修建了大量的宫殿、坛庙和园林，形成了今天中轴线的格局。"
+    "近代以来，北京逐渐发展为教育、科技和文化中心，多所著名高校和研究院所坐落于此。"
+    "如今，这座城市既保留了古老的胡同与城墙遗迹，也建起了现代化的交通网络。",
+    "def merge_intervals(intervals):\n"
+    "    intervals.sort(key=lambda x: x[0])\n"
+    "    merged = []\n"
+    "    for start, end in intervals:\n"
+    "        if merged and start <= merged[-1][1]:\n"
+    "            merged[-1][1] = max(merged[-1][1], end)\n"
+    "        else:\n"
+    "            merged.append([start, end])\n"
+    "    return merged\n\n"
+    "print(merge_intervals([[1, 3], [2, 6], [8, 10], [15, 18]]))",
+    "Q: A tank is filled by two pipes. The first fills it in 6 hours and the "
+    "second in 4 hours. If both are opened together, how long will it take?\n"
+    "A: In one hour the first pipe fills 1/6 of the tank and the second fills "
+    "1/4. Together they fill 1/6 + 1/4 = 5/12 of the tank per hour, so the "
+    "tank is full after 12/5 = 2.4 hours, that is 2 hours and 24 minutes.",
+    "Photosynthesis converts light energy into chemical energy stored in "
+    "glucose. In plants, chlorophyll absorbs light mostly in the blue and red "
+    "parts of the spectrum, which is why leaves appear green. The light "
+    "reactions split water molecules and release oxygen as a by-product, "
+    "while the Calvin cycle uses ATP and NADPH to fix carbon dioxide into "
+    "sugars. Together these two stages supply the energy that nearly all "
+    "food chains on Earth depend upon.",
+    "分布式训练把一个大模型切分到多张加速卡上。数据并行让每张卡处理不同的样本，"
+    "再通过梯度归约保持参数一致；张量并行把单层矩阵切分，需要频繁的集合通信；"
+    "流水并行按层切分，用微批填满流水线以减少气泡。三者往往组合使用，"
+    "此时通信开销与显存占用需要仔细权衡，否则扩展效率会随卡数增加而下降。",
+    "SELECT department, COUNT(*) AS headcount, AVG(salary) AS avg_salary\n"
+    "FROM employees\n"
+    "WHERE hire_date >= '2020-01-01' AND status = 'active'\n"
+    "GROUP BY department\n"
+    "HAVING COUNT(*) > 5\n"
+    "ORDER BY avg_salary DESC\n"
+    "LIMIT 10;",
+    "She opened the letter slowly, as though the paper itself might break. "
+    "It was short, only three sentences, and written in a hand she had not "
+    "seen for years. Outside the window the rain kept falling on the empty "
+    "street, and for a long moment she simply stood there, reading it again.",
+]
+
+
+def make_prompts(count: int, length: int, kind: str = "text",
+                 model_dir: str | None = None) -> list[list[int]]:
+    if kind == "text" and model_dir:
+        from transformers import AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
+        encoded = [tok.encode(t) for t in TEXT_PROMPTS]
+        out = []
+        for i in range(count):
+            # Concatenate *distinct* texts: repeating one text makes the
+            # continuation nearly deterministic and the NLL meaningless.
+            ids: list[int] = []
+            j = 0
+            while len(ids) < length:
+                ids += encoded[(i + j) % len(encoded)]
+                j += 1
+            out.append(ids[:length])
+        return out
     g = torch.Generator().manual_seed(1234)
     # Low ids avoid special tokens; only the length matters.
     return [torch.randint(0, 1000, (length,), generator=g).tolist()
             for _ in range(count)]
 
 
-def run_engine(model: str, args, with_logprobs: bool):
+def run_engine(model: str, args, with_logprobs: bool,
+               prompt_ids: list[list[int]] | None = None):
     from vllm import LLM, SamplingParams
 
     llm = LLM(
@@ -290,8 +362,10 @@ def run_engine(model: str, args, with_logprobs: bool):
         gpu_memory_utilization=args.gpu_mem_util,
         max_logprobs=max(args.top_k, 20) if with_logprobs else 20,
     )
-    prompts = [{"prompt_token_ids": ids}
-               for ids in make_prompts(args.num_prompts, args.input_len)]
+    if prompt_ids is None:
+        prompt_ids = make_prompts(args.num_prompts, args.input_len,
+                                  args.prompt_kind, model)
+    prompts = [{"prompt_token_ids": ids} for ids in prompt_ids]
     sp_kwargs = dict(temperature=0.0, max_tokens=args.gen_tokens,
                      ignore_eos=True)
     if with_logprobs:
@@ -316,14 +390,18 @@ def run_engine(model: str, args, with_logprobs: bool):
     return result
 
 
-def compare_logits(a, b) -> dict:
+def compare_logits(a, b, prompt_ids=None) -> dict:
     positions = 0
     top1_same = 0
     top5_overlap = []
     deltas = []
     max_delta = 0.0
     worst = None
-    for ra, rb in zip(a, b):
+    nll_a: list[float] = []
+    nll_b: list[float] = []
+    scored = 0
+    for pi, (ra, rb) in enumerate(zip(a, b)):
+        ids = prompt_ids[pi] if prompt_ids is not None else None
         for i, (pa, pb) in enumerate(zip(ra["prompt_logprobs"],
                                          rb["prompt_logprobs"])):
             if pa is None or pb is None:
@@ -341,8 +419,16 @@ def compare_logits(a, b) -> dict:
                     if d > max_delta:
                         max_delta = d
                         worst = (i, tok, pa[tok], pb[tok])
+            # Teacher-forced NLL of the actual next token, when it is scored.
+            if ids is not None and i < len(ids):
+                tok = ids[i]
+                if tok in pa and tok in pb:
+                    scored += 1
+                    nll_a.append(-pa[tok])
+                    nll_b.append(-pb[tok])
     deltas_t = torch.tensor(deltas) if deltas else torch.zeros(1)
-    return {
+    import math
+    stats = {
         "positions": positions,
         "top1_agreement": top1_same / positions if positions else 0.0,
         "top5_overlap": sum(top5_overlap) / len(top5_overlap) if top5_overlap else 0.0,
@@ -351,6 +437,17 @@ def compare_logits(a, b) -> dict:
         "mean_delta": deltas_t.mean().item(),
         "worst": worst,
     }
+    if scored:
+        na = sum(nll_a) / scored
+        nb = sum(nll_b) / scored
+        stats.update({
+            "scored": scored,
+            "nll_a": na,
+            "nll_b": nb,
+            "ppl_a": math.exp(na),
+            "ppl_b": math.exp(nb),
+        })
+    return stats
 
 
 def capture_raw_logits(model: str, args):
@@ -389,7 +486,7 @@ def capture_raw_logits(model: str, args):
 
     lpmod.LogitsProcessor._apply_head = patched
     try:
-        ids = make_prompts(1, args.input_len)[0]
+        ids = make_prompts(1, args.input_len, args.prompt_kind, model)[0]
         sp = SamplingParams(temperature=0.0, max_tokens=1, ignore_eos=True,
                             prompt_logprobs=args.top_k)
         llm.generate([{"prompt_token_ids": ids}], sp, use_tqdm=False)
@@ -456,10 +553,13 @@ def phase_logits_raw(args, coded, dense) -> bool:
 
 
 def phase_logits(args, coded, dense):
-    a = run_engine(str(coded), args, with_logprobs=True)
+    ids_list = make_prompts(args.num_prompts, args.input_len,
+                            args.prompt_kind, str(coded))
+    print("[logits] building codebook engine...", flush=True)
+    a = run_engine(str(coded), args, with_logprobs=True, prompt_ids=ids_list)
     print("[logits] building dense engine...", flush=True)
-    b = run_engine(str(dense), args, with_logprobs=True)
-    stats = compare_logits(a, b)
+    b = run_engine(str(dense), args, with_logprobs=True, prompt_ids=ids_list)
+    stats = compare_logits(a, b, ids_list)
     print(f"  positions compared      : {stats['positions']}")
     print(f"  top-1 token agreement   : {stats['top1_agreement'] * 100:.3f}%")
     print(f"  mean top-5 overlap      : {stats['top5_overlap'] * 100:.1f}%")
@@ -473,6 +573,14 @@ def phase_logits(args, coded, dense):
     out_a = [r["tokens"] for r in a]
     out_b = [r["tokens"] for r in b]
     print(f"  prompt count            : {len(out_a)}")
+    if "ppl_a" in stats:
+        print(f"  teacher-forced NLL      : codebook {stats['nll_a']:.4f}  "
+              f"reference {stats['nll_b']:.4f}  "
+              f"(+{stats['nll_a'] - stats['nll_b']:.4f} nats, "
+              f"{stats['scored']} tokens)")
+        print(f"  perplexity              : codebook {stats['ppl_a']:.3f}  "
+              f"reference {stats['ppl_b']:.3f}  "
+              f"(x{stats['ppl_a'] / stats['ppl_b']:.4f})")
     ok = stats["top1_agreement"] >= 0.99 and stats["max_delta"] <= 0.2
     print(f"[logits] {'PASS' if ok else 'FAIL'}")
     return ok, (out_a, out_b)
