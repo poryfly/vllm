@@ -592,3 +592,84 @@ def native_codebook_fused_forward(
         else:
             out[:, c0:c1].copy_(torch.nn.functional.linear(x2d, w))
     return out
+
+
+@triton.jit
+def _nc_expand_kernel(
+    codes_ptr, books_ptr, scales_ptr, cidx_ptr, out_ptr,
+    num_pairs, num_coded, K,
+    TOTAL_BLOCKS: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+    NUM_TABLES: tl.constexpr,
+    CONTIG: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < num_pairs
+    row = offs // num_coded
+    blk = offs - row * num_coded
+    w_offs = tl.arange(0, BLOCK_W)
+
+    acc = tl.zeros((BLOCK, BLOCK_W), dtype=tl.float32)
+    for t in tl.static_range(NUM_TABLES):
+        code = tl.load(
+            codes_ptr + (row * num_coded + blk) * NUM_TABLES + t,
+            mask=mask, other=0,
+        ).to(tl.int32)
+        base = books_ptr + ((blk * NUM_TABLES + t) * K + code) * BLOCK_W
+        acc += tl.load(
+            base[:, None] + w_offs[None, :], mask=mask[:, None], other=0.0
+        ).to(tl.float32)
+
+    scale = tl.load(scales_ptr + row, mask=mask, other=0.0)
+    res = (acc * scale[:, None]).to(tl.bfloat16)
+
+    if CONTIG:
+        dst_blk = blk
+    else:
+        dst_blk = tl.load(cidx_ptr + blk, mask=mask, other=0).to(tl.int32)
+    dst = out_ptr + row * (TOTAL_BLOCKS * BLOCK_W) + dst_blk * BLOCK_W
+    tl.store(dst[:, None] + w_offs[None, :], res, mask=mask[:, None])
+
+
+def native_codebook_expand_weight(
+    codes: torch.Tensor,
+    codebooks: torch.Tensor,
+    scales: torch.Tensor,
+    coded_block_indices: torch.Tensor,
+    dense_values: torch.Tensor | None,
+    dense_block_indices: torch.Tensor | None,
+    out: torch.Tensor,
+    contiguous: bool = False,
+    block: int = 64,
+) -> torch.Tensor:
+    """Expand coded blocks straight into a bf16 weight buffer.
+
+    The reconstruction path materialises an `out x blocks x 8` float32
+    intermediate, which is what made it ~10x slower than the fused pointwise
+    code Inductor generated. Writing the finished bf16 tile per (row, block)
+    pair avoids that buffer entirely.
+    """
+    rows, num_coded, num_tables = codes.shape
+    K = codebooks.shape[2]
+    block_width = codebooks.shape[3]
+    total_blocks = out.shape[1] // block_width
+    num_pairs = rows * num_coded
+    grid = (triton.cdiv(num_pairs, block),)
+    _nc_expand_kernel[grid](
+        codes, codebooks, scales, coded_block_indices, out,
+        num_pairs, num_coded, K,
+        TOTAL_BLOCKS=total_blocks,
+        BLOCK_W=block_width,
+        NUM_TABLES=num_tables,
+        CONTIG=contiguous,
+        BLOCK=block,
+        num_warps=4,
+        num_stages=2,
+    )
+    if dense_values is not None:
+        out.view(rows, total_blocks, block_width)[
+            :, dense_block_indices.long()
+        ] = dense_values.view(rows, -1, block_width)
+    return out

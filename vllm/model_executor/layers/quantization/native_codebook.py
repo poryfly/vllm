@@ -17,6 +17,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.layers.quantization.base_config import (
@@ -24,6 +25,10 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.utils.torch_utils import direct_register_custom_op
+
+logger = init_logger(__name__)
+
 
 
 _BASIS_REFLECTIONS = 64
@@ -39,6 +44,38 @@ _TRITON_FALLBACK_WARNED = False
 _ENABLE_MERGED_LAUNCH = os.environ.get("VLLM_NC_MERGED_LAUNCH", "1") != "0"
 _ENABLE_SPLIT_K = os.environ.get("VLLM_NC_SPLIT_K", "1") != "0"
 _GROUP_SIZE = int(os.environ.get("VLLM_NC_GROUP_SIZE", "1"))
+
+# Wrap the quantized linear in a custom op so the batch dispatch runs at
+# execution time. Without it, torch.compile resolves the `batch <= 16` branch
+# once during tracing and vLLM drops the guards, so every decode step replays
+# whichever path the warmup batch selected (see docs/native_codebook_27b_30pct_eval.md).
+_ENABLE_CUSTOM_OP = os.environ.get("VLLM_NC_CUSTOM_OP", "1") != "0"
+
+# Batch ceiling for the Triton kernel inside the custom op. Kept at 1: the kernel
+# re-reads the codebook for every input row, so at batch>1 the expand-once-then-
+# GEMM path wins. Measured on 30% at 512-in/64-out (isolated compile caches):
+#   batch=1  : gemv 28.98 ms  <  expand+GEMM 39.71 ms   -> Triton (this ceiling)
+#   batch=8  : expand+GEMM 1.06 req/s > gemv 0.75 req/s -> expand+GEMM
+#   batch~90 : expand+GEMM 3.58 req/s                   -> expand+GEMM
+# The remaining batch-8 gap to the Inductor-fused reconstruction (1.89 req/s) is
+# the prefill fusion loss documented in docs/native_codebook_27b_30pct_eval.md §3.2.
+_NC_OP_MAX_BATCH = int(os.environ.get("VLLM_NC_OP_MAX_BATCH", "1"))
+
+logger.info(
+    "native_codebook: custom op %s (batch ceiling %d, split-K %s, merged launch %s)",
+    "enabled" if _ENABLE_CUSTOM_OP else "disabled",
+    _NC_OP_MAX_BATCH,
+    _ENABLE_SPLIT_K,
+    _ENABLE_MERGED_LAUNCH,
+)
+if _ENABLE_CUSTOM_OP:
+    logger.warning(
+        "native_codebook custom op trades TTFT for decode throughput: measured "
+        "+34% (20% model) / +99% (30% model) first-token latency for "
+        "-22%/-27% decode TPOT, because prefill reconstruction can no longer "
+        "be fused by Inductor. Set VLLM_NC_CUSTOM_OP=0 to restore the old "
+        "behaviour."
+    )
 
 
 def _warn_triton_fallback(exc: Exception) -> None:
@@ -436,6 +473,41 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
         elif hasattr(layer, "codes"):
             self._build_standalone_group(layer)
 
+        self._cache_custom_op_meta(layer)
+
+    def _cache_custom_op_meta(self, layer: nn.Module) -> None:
+        """Flatten launch groups once so the per-call cost stays host-side only."""
+        groups = getattr(layer, "_nc_groups", None)
+        standalone = getattr(layer, "_nc_standalone_group", None)
+        if groups is not None:
+            layer._nc_op_groups, layer._nc_op_meta = _flatten_groups(groups)
+            layer._nc_op_dense = [
+                getattr(layer, f"{n}_weight") for n, _, _ in layer._nc_dense_shards
+            ]
+            cols: list[int] = []
+            for _, c0, c1 in layer._nc_dense_shards:
+                cols.extend((c0, c1))
+            layer._nc_op_dense_cols = cols
+        elif standalone is not None:
+            layer._nc_op_groups, layer._nc_op_meta = _flatten_groups([standalone])
+
+        if standalone is not None:
+            device = layer.codes.device
+            basis = getattr(layer, "_basis_vectors", None)
+            factor = getattr(layer, "_basis_factor", None)
+            layer._nc_op_basis = (
+                basis if basis is not None
+                else torch.empty(0, device=device, dtype=torch.float32)
+            )
+            layer._nc_op_factor = (
+                factor if factor is not None
+                else torch.empty(0, device=device, dtype=torch.float32)
+            )
+            layer._nc_op_has_basis = 0 if basis is None else 1
+            layer._nc_op_basis_is_dct = (
+                0 if getattr(layer, "_basis_type", "dct") != "dct" else 1
+            )
+
     def _build_standalone_group(self, layer: nn.Module) -> None:
         """Single-shard launch group for o_proj / down_proj (no copies)."""
         codes = layer.codes
@@ -455,9 +527,11 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
             "has_dense": num_dense > 0,
             "num_dense_blocks": num_dense,
             "row_offsets": i32(0),
+            "row_ends": i32(codes.shape[0]),
             "blk_bases": i32(0),
             "dense_blk_bases": i32(0),
             "col_starts": i32(0),
+            "col_ends": i32(codes.shape[0]),
             "codes": codes,
             "codebooks": layer.codebooks,
             "scales": layer.scales,
@@ -522,6 +596,7 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
             row_offsets_list: list[int] = []
             row_ends_list: list[int] = []
             col_starts_list: list[int] = []
+            col_ends_list: list[int] = []
             col_ranges_list: list[tuple[int, int]] = []
             blk_bases_list: list[int] = []
             dense_blk_bases_list: list[int] = []
@@ -533,6 +608,7 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
                 row_offsets_list.append(row_cursor)
                 row_ends_list.append(row_cursor + out_s)
                 col_starts_list.append(c0)
+                col_ends_list.append(c1)
                 col_ranges_list.append((c0, c1))
                 blk_bases_list.append(idx * num_coded)
                 dense_blk_bases_list.append(idx * num_dense)
@@ -612,6 +688,9 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
                 "col_starts": torch.tensor(
                     col_starts_list, dtype=torch.int32, device=device
                 ),
+                "col_ends": torch.tensor(
+                    col_ends_list, dtype=torch.int32, device=device
+                ),
                 "blk_bases": torch.tensor(
                     blk_bases_list, dtype=torch.int32, device=device
                 ),
@@ -670,6 +749,23 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
                 ).to(x2d.dtype)
             else:
                 xt = x2d
+
+            if _ENABLE_CUSTOM_OP and hasattr(layer, "_nc_op_groups"):
+                out = torch.empty(
+                    batch, group["total_rows"], device=x2d.device,
+                    dtype=torch.bfloat16,
+                )
+                nc_standalone_forward(
+                    x2d, xt, out,
+                    layer._nc_op_groups, layer._nc_op_meta,
+                    layer._nc_op_basis, layer._nc_op_factor,
+                    layer._nc_op_has_basis, layer._nc_op_basis_is_dct,
+                    _GROUP_SIZE, _NC_OP_MAX_BATCH, _ENABLE_SPLIT_K,
+                )
+                out = out.reshape(*x.shape[:-1], -1)
+                if bias is not None:
+                    out = out + bias
+                return out
 
             if batch <= _MAX_TRITON_BATCH and _ENABLE_SPLIT_K:
                 try:
@@ -734,6 +830,23 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
             (getattr(layer, f"{n}_weight"), c0, c1)
             for n, c0, c1 in getattr(layer, "_nc_dense_shards", [])
         ]
+
+        if (_ENABLE_CUSTOM_OP and _ENABLE_MERGED_LAUNCH and on_cuda
+                and hasattr(layer, "_nc_op_groups")):
+            out = torch.empty(
+                batch, layer._nc_total_out, device=x2d.device,
+                dtype=torch.bfloat16,
+            )
+            nc_fused_forward(
+                x2d, x_transformed, out,
+                layer._nc_op_groups, layer._nc_op_meta,
+                layer._nc_op_dense, layer._nc_op_dense_cols,
+                _GROUP_SIZE, _NC_OP_MAX_BATCH, _ENABLE_SPLIT_K,
+            )
+            out = out.reshape(*x.shape[:-1], out.shape[-1])
+            if bias is not None:
+                out = out + bias
+            return out
 
         if on_cuda and groups is not None:
             if batch <= _MAX_TRITON_BATCH and _ENABLE_MERGED_LAUNCH:
@@ -834,10 +947,38 @@ def _reconstruct_weight(
     compute_dtype: torch.dtype,
 ) -> torch.Tensor:
     """Reconstruct the full weight matrix from coded params."""
-    codes = getattr(layer, f"{name_prefix}codes").long()
-    codebooks = getattr(layer, f"{name_prefix}codebooks")
-    scales = getattr(layer, f"{name_prefix}scales").float()
+    return _reconstruct_from_tensors(
+        getattr(layer, f"{name_prefix}codes"),
+        getattr(layer, f"{name_prefix}codebooks"),
+        getattr(layer, f"{name_prefix}scales"),
+        getattr(layer, f"{name_prefix}coded_block_indices"),
+        getattr(layer, f"{name_prefix}dense_values", None),
+        getattr(layer, f"{name_prefix}dense_block_indices", None),
+        basis_vectors,
+        basis_type,
+        getattr(layer, "_basis_factor", None),
+        compute_dtype,
+    )
 
+
+def _reconstruct_from_tensors(
+    codes: torch.Tensor,
+    codebooks: torch.Tensor,
+    scales: torch.Tensor,
+    coded_indices: torch.Tensor,
+    dense_values: torch.Tensor | None,
+    dense_indices: torch.Tensor | None,
+    basis_vectors: torch.Tensor | None,
+    basis_type: str | None,
+    basis_factor: torch.Tensor | None,
+    compute_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Tensor-only weight reconstruction.
+
+    Kept free of host reads so it can run inside a captured region: the block
+    scatter uses `index_copy_` instead of materialising Python index lists.
+    """
+    codes = codes.long()
     out_features, num_coded_blocks, num_tables = codes.shape
     block_width = codebooks.shape[3]
     block_idx = torch.arange(num_coded_blocks, device=codes.device)
@@ -851,27 +992,22 @@ def _reconstruct_weight(
         decoded += table_t[block_idx, codes[:, :, t]].float()
     # decoded: [out, num_coded, block_width]
 
-    dense_vals_param = getattr(layer, f"{name_prefix}dense_values", None)
-    if dense_vals_param is not None:
-        coded_indices = getattr(layer, f"{name_prefix}coded_block_indices").tolist()
-        dense_indices = getattr(layer, f"{name_prefix}dense_block_indices").tolist()
-        total_blocks = len(coded_indices) + len(dense_indices)
-        in_dim = total_blocks * block_width
-        coefficients = torch.zeros(out_features, in_dim, dtype=torch.float32,
-                                   device=codes.device)
-        for i, blk_idx in enumerate(coded_indices):
-            coefficients[:, blk_idx * block_width:(blk_idx + 1) * block_width] = decoded[:, i, :]
-        dv = dense_vals_param.float()
-        for i, blk_idx in enumerate(dense_indices):
-            coefficients[:, blk_idx * block_width:(blk_idx + 1) * block_width] = dv[:, i * block_width:(i + 1) * block_width]
+    if dense_values is not None:
+        total_blocks = coded_indices.shape[0] + dense_indices.shape[0]
+        coefficients = torch.zeros(out_features, total_blocks, block_width,
+                                   dtype=torch.float32, device=codes.device)
+        coefficients.index_copy_(1, coded_indices.long(), decoded)
+        coefficients[:, dense_indices.long()] = dense_values.float().reshape(
+            out_features, -1, block_width
+        )
+        coefficients = coefficients.reshape(out_features, -1)
     else:
         coefficients = decoded.reshape(out_features, -1)
 
     # Apply Q^T on weight side (inverse transform) if basis is not identity
     if basis_vectors is not None:
         coefficients = _apply_basis_qt(
-            basis_vectors, coefficients, basis_type or "dct",
-            getattr(layer, "_basis_factor", None),
+            basis_vectors, coefficients, basis_type or "dct", basis_factor,
         )
 
     return (coefficients * scales[:, None]).to(compute_dtype)
@@ -941,3 +1077,370 @@ def _apply_basis_qt(
     y = weight_rows.float()
     y = y - ((y @ v.T) @ t.T) @ v
     return _idct(y) if basis_type == "dct" else y
+
+
+# ---------------------------------------------------------------------------
+# Custom operators: keep the batch dispatch at execution time
+# ---------------------------------------------------------------------------
+#
+# vLLM drops every Dynamo guard (compilation/wrapper.py sets
+# `skip_all_guards_unsafe` unless `evaluate_guards` is on), so a Python branch
+# on a symbolic shape resolves once during tracing and is never revisited.
+# `if batch <= _MAX_TRITON_BATCH` therefore has to live inside an opaque op,
+# where it is evaluated against the real tensor at run time.
+
+_GROUP_TENSOR_ORDER = (
+    "codes", "codebooks", "scales", "coded_block_indices",
+    "dense_values", "dense_block_indices",
+    "row_offsets", "blk_bases", "dense_blk_bases", "col_starts",
+)
+_GROUP_STRIDE = len(_GROUP_TENSOR_ORDER)
+
+
+def _flatten_groups(
+    groups: list[dict[str, Any]],
+) -> tuple[list[torch.Tensor], list[int]]:
+    """Pack group tensors plus their integer layout into flat lists.
+
+    Integer spans are baked here (build time) so the op never needs a host read
+    from a device tensor — that would be illegal inside a captured region.
+    """
+    flat: list[torch.Tensor] = []
+    meta: list[int] = []
+    for g in groups:
+        for key in _GROUP_TENSOR_ORDER:
+            t = g.get(key)
+            if t is None:
+                t = g["scales"] if key == "dense_values" else g["coded_block_indices"]
+            flat.append(t)
+        n = g["num_shards"]
+        meta.append(n)
+        meta.append(1 if g["has_dense"] else 0)
+        ids = g["coded_block_indices"]
+        meta.append(int(torch.equal(
+            ids,
+            torch.arange(ids.numel(), device=ids.device, dtype=ids.dtype),
+        )))
+        for key in ("row_offsets", "row_ends", "blk_bases",
+                    "dense_blk_bases", "col_starts", "col_ends"):
+            meta.extend(int(v) for v in g[key].tolist())
+    return flat, meta
+
+
+def _parse_group(
+    flat: list[torch.Tensor], meta: list[int], pos: int, flat_base: int
+) -> tuple[dict[str, Any], tuple[list[int], ...], int]:
+    """Rebuild one group dict plus its integer spans from the flat encoding."""
+    n = meta[pos]
+    pos += 1
+    has_dense = bool(meta[pos])
+    pos += 1
+    contiguous = bool(meta[pos])
+    pos += 1
+    spans = []
+    for _ in range(6):
+        spans.append(meta[pos:pos + n])
+        pos += n
+    g = {key: flat[flat_base + j] for j, key in enumerate(_GROUP_TENSOR_ORDER)}
+    g["shards"] = [""] * n
+    g["num_shards"] = n
+    g["has_dense"] = has_dense
+    g["contiguous"] = contiguous
+    g["total_rows"] = g["codes"].shape[0]
+    g["num_coded_blocks"] = g["codes"].shape[1]
+    g["K"] = g["codebooks"].shape[2]
+    g["num_dense_blocks"] = (
+        g["dense_block_indices"].shape[0] if has_dense else 0
+    )
+    return g, tuple(spans), pos
+
+
+def _decode_groups(
+    flat: list[torch.Tensor], meta: list[int]
+) -> list[tuple[dict[str, Any], tuple[list[int], ...]]]:
+    out = []
+    pos = 0
+    for i in range(len(flat) // _GROUP_STRIDE):
+        g, spans, pos = _parse_group(flat, meta, pos, i * _GROUP_STRIDE)
+        out.append((g, spans))
+    return out
+
+
+def _gather_group_columns(
+    out: torch.Tensor, group: dict[str, Any], col_starts: list[int],
+    col_ends: list[int],
+) -> torch.Tensor:
+    """Gather a group's scattered column ranges back into declaration order."""
+    if len(col_starts) == 1:
+        return out[:, col_starts[0]:col_ends[0]]
+    return torch.cat(
+        [out[:, c0:c1] for c0, c1 in zip(col_starts, col_ends)], dim=-1
+    )
+
+
+def _nc_fused_forward_impl(
+    x2d: torch.Tensor,
+    x_t: torch.Tensor,
+    out: torch.Tensor,
+    group_tensors: list[torch.Tensor],
+    group_meta: list[int],
+    dense_weights: list[torch.Tensor],
+    dense_cols: list[int],
+    group_size: int,
+    max_batch: int,
+    enable_split: bool,
+) -> None:
+    from .native_codebook_triton import (
+        native_codebook_group_gemv,
+    )
+
+    batch = x2d.size(0)
+    groups = _decode_groups(group_tensors, group_meta)
+
+    if batch <= max_batch:
+        xt = x_t.contiguous()
+        for g, _ in groups:
+            native_codebook_group_gemv(
+                xt, g, out, None if enable_split else 1, group_size=group_size,
+            )
+        for j, w in enumerate(dense_weights):
+            c0, c1 = dense_cols[2 * j], dense_cols[2 * j + 1]
+            if batch == 1:
+                torch.mm(x2d, w.t(), out=out[:, c0:c1])
+            else:
+                out[:, c0:c1].copy_(
+                    torch.nn.functional.linear(x2d, w)
+                )
+        return
+
+    # Prefill: rebuild each shard's dense weight, then a plain GEMM per shard.
+    _prefill_fused(x2d, x_t, out, group_tensors, group_meta,
+                   dense_weights, dense_cols)
+
+
+def _nc_prefill_fused(
+    x2d: torch.Tensor,
+    x_t: torch.Tensor,
+    out: torch.Tensor,
+    group_tensors: list[torch.Tensor],
+    group_meta: list[int],
+    dense_weights: list[torch.Tensor],
+    dense_cols: list[int],
+) -> None:
+    from .native_codebook_triton import native_codebook_expand_weight
+
+    fused_ok = x2d.dtype == torch.bfloat16 and x2d.device.type == "cuda"
+    block_width = 8
+    for g, (row_off, row_end, blk, dense_blk, col_start, col_end) in _decode_groups(
+        group_tensors, group_meta
+    ):
+        codes = g["codes"]
+        books = g["codebooks"]
+        scales = g["scales"]
+        cidx = g["coded_block_indices"]
+        dv = g["dense_values"] if g["has_dense"] else None
+        didx = g["dense_block_indices"] if g["has_dense"] else None
+        num_coded = g["num_coded_blocks"]
+        num_dense = g["num_dense_blocks"]
+        block_width = books.shape[3]
+        for k in range(g["num_shards"]):
+            r0, r1 = row_off[k], row_end[k]
+            b0 = blk[k]
+            d0 = dense_blk[k]
+            shard_codes = codes[r0:r1]
+            shard_books = books[b0:b0 + num_coded]
+            shard_cidx = cidx[b0:b0 + num_coded]
+            shard_dv = dv[r0:r1] if dv is not None else None
+            shard_didx = didx[d0:d0 + num_dense] if didx is not None else None
+            if fused_ok:
+                w = torch.empty(
+                    r1 - r0, (num_coded + num_dense) * block_width,
+                    device=x2d.device, dtype=x2d.dtype,
+                )
+                native_codebook_expand_weight(
+                    shard_codes, shard_books, scales[r0:r1], shard_cidx,
+                    shard_dv, shard_didx, w,
+                    contiguous=g["contiguous"],
+                )
+            else:
+                w = _reconstruct_from_tensors(
+                    shard_codes, shard_books, scales[r0:r1], shard_cidx,
+                    shard_dv, shard_didx, None, None, None, x2d.dtype,
+                )
+            out[:, col_start[k]:col_end[k]].copy_(
+                torch.nn.functional.linear(x_t, w)
+            )
+    for j, w in enumerate(dense_weights):
+        c0, c1 = dense_cols[2 * j], dense_cols[2 * j + 1]
+        out[:, c0:c1].copy_(torch.nn.functional.linear(x2d, w))
+
+
+_PREFILL_COMPILED = None
+
+
+def _prefill_fused(
+    x2d: torch.Tensor,
+    x_t: torch.Tensor,
+    out: torch.Tensor,
+    group_tensors: list[torch.Tensor],
+    group_meta: list[int],
+    dense_weights: list[torch.Tensor],
+    dense_cols: list[int],
+) -> None:
+    """Run the prefill reconstruction on a fused graph.
+
+    Inside the custom op Inductor cannot fuse the reconstruction, which tripled
+    TTFT. Compiling just this branch restores the fusion; during CUDA graph
+    capture the plain eager body is used instead.
+    """
+    global _PREFILL_COMPILED
+    _nc_prefill_fused(
+        x2d, x_t, out, group_tensors, group_meta, dense_weights, dense_cols
+    )
+
+
+def _nc_fused_forward_fake(
+    x2d: torch.Tensor,
+    x_t: torch.Tensor,
+    out: torch.Tensor,
+    group_tensors: list[torch.Tensor],
+    group_meta: list[int],
+    dense_weights: list[torch.Tensor],
+    dense_cols: list[int],
+    group_size: int,
+    max_batch: int,
+    enable_split: bool,
+) -> None:
+    assert out.dim() == 2, f"expected a 2-D output buffer, got {out.shape}"
+    assert out.dtype == torch.bfloat16, f"expected bf16 output, got {out.dtype}"
+    return None
+
+
+def _nc_standalone_forward_impl(
+    x2d: torch.Tensor,
+    x_t: torch.Tensor,
+    out: torch.Tensor,
+    group_tensors: list[torch.Tensor],
+    group_meta: list[int],
+    basis_vectors: torch.Tensor,
+    basis_factor: torch.Tensor,
+    has_basis: int,
+    basis_is_dct: int,
+    group_size: int,
+    max_batch: int,
+    use_group_gemv: bool,
+) -> None:
+    from .native_codebook_triton import (
+        native_codebook_gemv,
+        native_codebook_group_gemv,
+    )
+
+    g, _ = _decode_groups(group_tensors, group_meta)[0]
+    batch = x2d.size(0)
+
+    if batch <= max_batch:
+        xt = x_t.contiguous()
+        if use_group_gemv:
+            native_codebook_group_gemv(xt, g, out, group_size=group_size)
+        else:
+            out.copy_(native_codebook_gemv(
+                xt, g["codes"], g["codebooks"], g["scales"],
+                g["coded_block_indices"], g["dense_values"],
+                g["dense_block_indices"], None, "identity", None,
+                group_size=group_size,
+            ))
+        return
+
+    # Prefill. The fused path expands through `_nc_expand_kernel`; do the same
+    # here — ncu-free profiling showed the Python reconstruction chain
+    # (`index_copy_` + arange/index/select) costing 22.7 ms per prefill across
+    # the standalone projections, versus 4.38 TB/s for the expand kernel.
+    # The expand kernel does not apply a basis transform, so fall back when one
+    # is present.
+    if not has_basis and x2d.dtype == torch.bfloat16 and x2d.device.type == "cuda":
+        from .native_codebook_triton import native_codebook_expand_weight
+
+        bw = g["codebooks"].shape[3]
+        w = torch.empty(
+            g["total_rows"],
+            (g["num_coded_blocks"] + g["num_dense_blocks"]) * bw,
+            device=x2d.device,
+            dtype=x2d.dtype,
+        )
+        native_codebook_expand_weight(
+            g["codes"], g["codebooks"], g["scales"], g["coded_block_indices"],
+            g["dense_values"] if g["has_dense"] else None,
+            g["dense_block_indices"] if g["has_dense"] else None,
+            w, contiguous=g["contiguous"],
+        )
+        out.copy_(torch.nn.functional.linear(x2d, w))
+        return
+
+    w = _reconstruct_from_tensors(
+        g["codes"], g["codebooks"], g["scales"], g["coded_block_indices"],
+        g["dense_values"] if g["has_dense"] else None,
+        g["dense_block_indices"] if g["has_dense"] else None,
+        basis_vectors if has_basis else None,
+        "dct" if basis_is_dct else "identity",
+        basis_factor if has_basis else None,
+        x2d.dtype,
+    )
+    out.copy_(torch.nn.functional.linear(x2d, w))
+
+
+def _nc_standalone_forward_fake(
+    x2d: torch.Tensor,
+    x_t: torch.Tensor,
+    out: torch.Tensor,
+    group_tensors: list[torch.Tensor],
+    group_meta: list[int],
+    basis_vectors: torch.Tensor,
+    basis_factor: torch.Tensor,
+    has_basis: int,
+    basis_is_dct: int,
+    group_size: int,
+    max_batch: int,
+    use_group_gemv: bool,
+) -> None:
+    assert out.dim() == 2, f"expected a 2-D output buffer, got {out.shape}"
+    assert out.dtype == torch.bfloat16, f"expected bf16 output, got {out.dtype}"
+    return None
+
+
+direct_register_custom_op(
+    op_name="native_codebook_fused",
+    op_func=_nc_fused_forward_impl,
+    mutates_args=["out"],
+    fake_impl=_nc_fused_forward_fake,
+)
+direct_register_custom_op(
+    op_name="native_codebook_standalone",
+    op_func=_nc_standalone_forward_impl,
+    mutates_args=["out"],
+    fake_impl=_nc_standalone_forward_fake,
+)
+
+
+def _eager_bypass(op_name: str, op_func):
+    """Dispatch only while tracing; eager calls go straight to `op_func`.
+
+    Local copy of `vllm.utils.torch_utils.eager_bypass_custom_op`, which is not
+    present in every deployed vLLM build.
+    """
+    op = getattr(torch.ops.vllm, op_name)
+
+    def wrapper(*args, **kwargs):
+        if torch.compiler.is_compiling():
+            return op(*args, **kwargs)
+        return op_func(*args, **kwargs)
+
+    return wrapper
+
+
+nc_fused_forward = _eager_bypass(
+    "native_codebook_fused", _nc_fused_forward_impl
+)
+nc_standalone_forward = _eager_bypass(
+    "native_codebook_standalone", _nc_standalone_forward_impl
+)
+
