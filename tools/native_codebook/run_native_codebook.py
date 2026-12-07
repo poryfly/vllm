@@ -11,6 +11,8 @@ p.add_argument('--prompt', action='append', default=None)
 p.add_argument('--max-tokens', type=int, default=16)
 p.add_argument('--max-model-len', type=int, default=128)
 p.add_argument('--gpu-mem-util', type=float, default=0.85)
+p.add_argument('--enforce-eager', action='store_true',
+               help='disable CUDA graphs; costs 1.7-3x on decode')
 args = p.parse_args()
 
 os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
@@ -27,7 +29,7 @@ llm = LLM(
     quantization='native_codebook',  # optional: config.json already declares it
     dtype='bfloat16',
     tensor_parallel_size=1,
-    enforce_eager=True,  # CUDA graph capture is not validated
+    enforce_eager=args.enforce_eager,
     enable_prefix_caching=False,
     max_model_len=args.max_model_len,
     gpu_memory_utilization=args.gpu_mem_util,

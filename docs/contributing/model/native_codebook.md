@@ -174,6 +174,66 @@ vllm serve models/qwen3-32b-native-codebook-hf \
 The `--quantization native_codebook` flag is optional when `config.json`
 already declares `quant_method: "native_codebook"`.
 
+Keep CUDA graphs on (the default). `--enforce-eager` costs 1.7–3× on decode:
+the lookup kernel is launched once per projection group and every launch is
+exposed.
+
+Qwen3.8-27B is a hybrid GDN model, so `--max-num-seqs` is bounded by the Mamba
+cache rather than the KV cache. The default 1024 exceeds the available blocks;
+use `--max-num-seqs 500` or lower.
+
+### Compile path and the custom-op boundary
+
+`torch.compile` evaluates the `batch <= 16` dispatch once, while tracing, and
+vLLM installs `torch.compiler.skip_all_guards_unsafe`, which drops the guards
+that would have forced a recompile. Left alone the warmup batch freezes the
+branch, and decode replays the full weight-reconstruction path instead of the
+lookup kernel. The linear layer is therefore wrapped in
+`torch.library.custom_op` (`native_codebook_fused`, `native_codebook_standalone`)
+so the dispatch runs at execution time.
+
+| Env var | Default | Effect |
+|---|---|---|
+| `VLLM_NC_CUSTOM_OP` | `1` | `0` restores the previous behaviour: decode rebuilds the weights (slower), but prefill reconstruction can be fused by Inductor |
+| `VLLM_NC_OP_MAX_BATCH` | `1` | Batch ceiling for the lookup kernel inside the op. Do not raise it — at batch > 1 the kernel re-reads the codebook for every row, and expand-then-GEMM wins |
+
+Turning the op off buys back first-token latency and gives up decode
+throughput. Measured on Qwen3.8-27B, one H20, TP=1, 512 in / 64 out:
+
+| | custom op on | custom op off |
+|---|---|---|
+| TPOT, 30% model | 29.40 ms | 39.71 ms |
+| TTFT, 30% model | 237.32 ms | 230.03 ms |
+| TPOT, 20% model | 25.31 ms | 33.06 ms |
+| TTFT, 20% model | 229.53 ms | 222.93 ms |
+
+The TTFT cost is fixed rather than proportional: the expand kernel runs once
+per prefill, so it is +163% on a 5-token prompt and +3.2% on a 512-token one
+(30% model). Enable the op when decode dominates, disable it for short-prompt
+interactive use.
+
+`VLLM_NC_CUSTOM_OP` is not part of the `torch.compile` cache key. When
+comparing the two, point `VLLM_CACHE_ROOT` at a separate directory per
+configuration — otherwise the second run silently reuses the first one's graph.
+
+### GPU memory
+
+Weights shrink, but the process total does not: vLLM fills
+`--gpu-memory-utilization` with KV cache, so the saving is realised as a larger
+KV cache instead of a smaller footprint. Qwen3.8-27B, one H20, 2048 context,
+`--gpu-memory-utilization 0.85`:
+
+| | 30% codebook | dense BF16 |
+|---|---|---|
+| Model weights | 37.55 GiB | 51.10 GiB |
+| KV cache | 38.30 GiB | 25.52 GiB |
+| KV cache capacity | 182,044 tokens | 121,287 tokens |
+| Max concurrency @ 2048 ctx | 88.9× | 59.2× |
+| Process total, idle / under load | 80.6 / 82.9 GiB | 80.8 / 83.1 GiB |
+
+A lower `--gpu-memory-utilization` (or an explicit `--kv-cache-memory`) is the
+only way to see the 13.55 GiB weight saving as a lower total.
+
 ## Execution stages
 
 ### Stage 1 — PyTorch reference path (default)
