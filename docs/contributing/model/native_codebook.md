@@ -261,6 +261,31 @@ Stage 2 falls back silently to Stage 1 on any exception.
 To force Stage 1 for debugging, set `layer._force_pt_path = True` on the
 linear layers.
 
+## Tools
+
+`tools/native_codebook/` holds the conversion, debug and evaluation scripts.
+Format-exploration experiments that produced a published negative result live
+in `tools/native_codebook/research/` and are not part of the normal workflow.
+
+| Script | Purpose |
+|---|---|
+| `convert_to_hf_safetensors.py` | Native checkpoint → HF safetensors (0.6B / 32B / 27B) |
+| `verify_conversion.py` | Reconstruct and compare every projection, source vs converted |
+| `test_convert_qwen38.py` | Unit test for the 27B converter branch (synthetic source) |
+| `run_native_codebook.py` | Generate through `vllm.LLM` (installed package) |
+| `run_native_codebook_local.py` | Generate with the repo sources loaded in-process |
+| `serve_native_codebook.sh` / `serve_native_codebook_local.py` | Same, for `vllm serve` |
+| `verify_inference_alignment.py` | Weights / kernel / logits alignment against a decoded dense model |
+| `verify_triton_kernel.py` | Stage 2 (Triton) vs Stage 1 (PyTorch) equivalence, incl. DCT basis |
+| `verify_v3_grouping.py` | Grouped-launch plan and shard bookkeeping |
+| `verify_v3_kernel.py` | Grouped launch + split-K numerics |
+| `verify_v3_real_layer.py` | Same on real weights of one projection |
+| `verify_v3_fallback.py` | Each fast path degrades to reconstruction on exception |
+| `benchmark_native_codebook.py` | TTFT / TPOT (differential) and throughput |
+| `bench_mode_concurrency.py` | CUDA-graph vs eager at 1 and N concurrent requests |
+| `profile_kernel_breakdown.py` | Per-kernel decode breakdown via `torch.profiler` |
+| `profile_decode_launch.py` | Single decode launch under `ncu` |
+
 ## Benchmarking
 
 ```bash
