@@ -1250,12 +1250,7 @@ def _nc_fused_forward_impl(
             )
         for j, w in enumerate(dense_weights):
             c0, c1 = dense_cols[2 * j], dense_cols[2 * j + 1]
-            if batch == 1:
-                torch.mm(x2d, w.t(), out=out[:, c0:c1])
-            else:
-                out[:, c0:c1].copy_(
-                    torch.nn.functional.linear(x2d, w)
-                )
+            torch.mm(x2d, w.t(), out=out[:, c0:c1])
         return
 
     # Prefill: rebuild each shard's dense weight, then a plain GEMM per shard.
@@ -1452,7 +1447,10 @@ def _nc_standalone_forward_impl(
             g["dense_block_indices"] if g["has_dense"] else None,
             w, contiguous=g["contiguous"],
         )
-        out.copy_(torch.nn.functional.linear(x2d, w))
+        # Same in-place form as the fused prefill path: `copy_(F.linear(...))`
+        # buys a full temporary plus a copy of it, `mm(out=...)` writes `out`
+        # directly. Verified bitwise identical.
+        torch.mm(x2d, w.t(), out=out)
         return
 
     w = _reconstruct_from_tensors(
@@ -1464,7 +1462,7 @@ def _nc_standalone_forward_impl(
         basis_factor if has_basis else None,
         x2d.dtype,
     )
-    out.copy_(torch.nn.functional.linear(x2d, w))
+    torch.mm(x2d, w.t(), out=out)
 
 
 def _nc_standalone_forward_fake(

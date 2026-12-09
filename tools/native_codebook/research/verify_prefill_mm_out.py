@@ -157,6 +157,45 @@ def part_b_function(ncmod, batch=2048):
     return ok
 
 
+def part_d_standalone(ncmod, batch=2048):
+    """Old body vs new body of `_nc_standalone_forward_impl` (prefill arm)."""
+    print("\n== Part D: _nc_standalone_forward_impl, old body vs new body ==")
+    src = textwrap.dedent(inspect.getsource(ncmod._nc_standalone_forward_impl))
+    new = "torch.mm(x2d, w.t(), out=out)"
+    old = "out.copy_(torch.nn.functional.linear(x2d, w))"
+    if new not in src:
+        raise SystemExit("standalone prefill path has not been patched")
+    if old in src:
+        raise SystemExit("standalone prefill path still has the copy form")
+    ns = dict(ncmod.__dict__)
+    exec(compile(src.replace(new, old), "<old standalone>", "exec"), ns)
+    old_fn = ns["_nc_standalone_forward_impl"]
+
+    rows, nc, K, inf = 1024, 640, 256, 5120
+    g = build_group(rows, nc, K, tensor_count=1)
+    flat, meta = ncmod._flatten_groups([g])
+    x = torch.randn(batch, inf, device="cuda", dtype=torch.bfloat16)
+
+    a = torch.empty(batch, rows, device="cuda", dtype=torch.bfloat16)
+    b = torch.empty(batch, rows, device="cuda", dtype=torch.bfloat16)
+    a.fill_(float("nan"))
+    b.fill_(float("nan"))
+    kw = dict(basis_vectors=None, basis_factor=None, has_basis=0,
+              basis_is_dct=0, group_size=1, max_batch=1, use_group_gemv=True)
+    old_fn(x, x, a, flat, meta, **kw)
+    ncmod._nc_standalone_forward_impl(x, x, b, flat, meta, **kw)
+
+    same = torch.equal(b, a)
+    dmax = (b.float() - a.float()).abs().max().item()
+    ulp = float(a.abs().max()) * 2.0 ** -8 or 1e-9
+    nan = torch.isnan(b).any().item()
+    ok = (same or dmax <= 2 * ulp) and not nan
+    print(f"  {batch} tokens, {rows} rows, whole `out` written")
+    print(f"  {'OK ' if ok else 'BAD'} bitwise={same} max|d|={dmax:.3e} "
+          f"({dmax/ulp:.2f} ULP)  unwritten={nan}")
+    return ok
+
+
 def part_c_timing(batch=16384, rows=17408, inf=5120, reps=5):
     """Price both formulations at the shipped prefill geometry."""
     print(f"\n== Part C: timing at batch={batch} rows={rows} in={inf} ==")
@@ -209,13 +248,15 @@ def main():
 
     a = part_a_shapes()
     b = part_b_function(ncmod)
+    d = part_d_standalone(ncmod)
     c = part_c_timing()
 
     print("\n== verdict ==")
     print(f"  formulations agree            : {'PASS' if a else 'FAIL'}")
-    print(f"  prefill output unchanged      : {'PASS' if b else 'FAIL'}")
+    print(f"  fused prefill output unchanged: {'PASS' if b else 'FAIL'}")
+    print(f"  standalone prefill unchanged  : {'PASS' if d else 'FAIL'}")
     print(f"  in-place saving               : {c:.3f} ms/pass")
-    if not (a and b):
+    if not (a and b and d):
         raise SystemExit(1)
 
 
