@@ -196,6 +196,7 @@ so the dispatch runs at execution time.
 |---|---|---|
 | `VLLM_NC_CUSTOM_OP` | `1` | `0` restores the previous behaviour: decode rebuilds the weights (slower), but prefill reconstruction can be fused by Inductor |
 | `VLLM_NC_OP_MAX_BATCH` | `1` | Batch ceiling for the lookup kernel inside the op. Do not raise it — at batch > 1 the kernel re-reads the codebook for every row, and expand-then-GEMM wins |
+| `VLLM_NC_FUSED_DECODE_GEMM` | `0` | `1` fuses the codebook decode into the batch > 1 GEMM so the expanded bf16 weight never reaches HBM. Measured **slower** than expand-then-GEMM on the 30% model (0.88× throughput), so it stays off; see `docs/native_codebook_27b_30pct_eval.md` for the measurements. Requires identity block indices and no retained dense blocks — those shards fall back and log a warning |
 
 Turning the op off buys back first-token latency and gives up decode
 throughput. Measured on Qwen3.8-27B, one H20, TP=1, 512 in / 64 out:
@@ -215,6 +216,10 @@ interactive use.
 `VLLM_NC_CUSTOM_OP` is not part of the `torch.compile` cache key. When
 comparing the two, point `VLLM_CACHE_ROOT` at a separate directory per
 configuration — otherwise the second run silently reuses the first one's graph.
+
+The same applies to `VLLM_NC_FUSED_DECODE_GEMM`: it is read once at import and
+is not part of the cache key either, so an A/B of that switch needs its own
+`VLLM_CACHE_ROOT` per arm.
 
 ### GPU memory
 

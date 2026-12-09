@@ -61,6 +61,36 @@ _ENABLE_CUSTOM_OP = os.environ.get("VLLM_NC_CUSTOM_OP", "1") != "0"
 # the prefill fusion loss documented in docs/native_codebook_27b_30pct_eval.md §3.2.
 _NC_OP_MAX_BATCH = int(os.environ.get("VLLM_NC_OP_MAX_BATCH", "1"))
 
+# Fuse the codebook decode into the batch>1 GEMM so the expanded bf16 weight is
+# never written to HBM. At batch 100 that saves 16.33 GiB of writes and 16.33
+# GiB of re-reads per decode step on the 30% model; the arithmetic is 18-31 %
+# slower than cuBLAS, so the win is purely the traffic it removes. Off by
+# default until the evaluation in openspec/changes/
+# native-codebook-fused-tile-decode-gemm/ clears it.
+_ENABLE_FUSED_DECODE_GEMM = (
+    os.environ.get("VLLM_NC_FUSED_DECODE_GEMM", "0") != "0"
+)
+
+# Shards that could not take the fused path while the switch was on, keyed by
+# reason. The fused kernel is only valid for identity block indices and for
+# groups without retained dense blocks, and a wrong fallback is silent — the
+# output is still produced, just by the slow path. This counter is the only
+# evidence that a model quietly lost the optimisation, so it is kept cheap
+# (dict increment, no allocation) and logged once per reason.
+_FUSED_DECODE_FALLBACKS: dict[str, int] = {}
+_FUSED_DECODE_FALLBACK_LOGGED: set[str] = set()
+
+
+def _note_fused_decode_fallback(reason: str) -> None:
+    _FUSED_DECODE_FALLBACKS[reason] = _FUSED_DECODE_FALLBACKS.get(reason, 0) + 1
+    if reason not in _FUSED_DECODE_FALLBACK_LOGGED:
+        _FUSED_DECODE_FALLBACK_LOGGED.add(reason)
+        logger.warning(
+            "native_codebook: fused decode GEMM declined (%s); that shard "
+            "uses expand+GEMM. This is correct but slower.", reason,
+        )
+
+
 logger.info(
     "native_codebook: custom op %s (batch ceiling %d, split-K %s, merged launch %s)",
     "enabled" if _ENABLE_CUSTOM_OP else "disabled",
@@ -1121,6 +1151,18 @@ def _flatten_groups(
             ids,
             torch.arange(ids.numel(), device=ids.device, dtype=ids.dtype),
         )))
+        # Per-shard identity, which is what the fused decode GEMM needs. The
+        # group-wide flag above is the wrong predicate: a multi-shard group
+        # concatenates each shard's indices, so three shards of arange(640)
+        # give [0..639, 0..639, 0..639] and never equal arange(1920) — every
+        # multi-shard group would be denied the fused path even when each of
+        # its shards is perfectly identity-mapped.
+        per = g["num_coded_blocks"]
+        meta.append(int(all(
+            torch.equal(ids[i * per:(i + 1) * per],
+                        torch.arange(per, device=ids.device, dtype=ids.dtype))
+            for i in range(n)
+        )))
         for key in ("row_offsets", "row_ends", "blk_bases",
                     "dense_blk_bases", "col_starts", "col_ends"):
             meta.extend(int(v) for v in g[key].tolist())
@@ -1137,6 +1179,8 @@ def _parse_group(
     pos += 1
     contiguous = bool(meta[pos])
     pos += 1
+    shard_contiguous = bool(meta[pos])
+    pos += 1
     spans = []
     for _ in range(6):
         spans.append(meta[pos:pos + n])
@@ -1146,6 +1190,7 @@ def _parse_group(
     g["num_shards"] = n
     g["has_dense"] = has_dense
     g["contiguous"] = contiguous
+    g["shard_contiguous"] = shard_contiguous
     g["total_rows"] = g["codes"].shape[0]
     g["num_coded_blocks"] = g["codes"].shape[1]
     g["K"] = g["codebooks"].shape[2]
@@ -1227,7 +1272,10 @@ def _nc_prefill_fused(
     dense_weights: list[torch.Tensor],
     dense_cols: list[int],
 ) -> None:
-    from .native_codebook_triton import native_codebook_expand_weight
+    from .native_codebook_triton import (
+        native_codebook_expand_weight,
+        native_codebook_fused_decode_gemm,
+    )
 
     fused_ok = x2d.dtype == torch.bfloat16 and x2d.device.type == "cuda"
     block_width = 8
@@ -1243,6 +1291,21 @@ def _nc_prefill_fused(
         num_coded = g["num_coded_blocks"]
         num_dense = g["num_dense_blocks"]
         block_width = books.shape[3]
+        # The fused kernel needs identity block indices (BK consecutive blocks
+        # must be consecutive input columns) and no retained dense blocks.
+        can_fuse = (
+            fused_ok
+            and _ENABLE_FUSED_DECODE_GEMM
+            and g["shard_contiguous"]
+            and not g["has_dense"]
+        )
+        if _ENABLE_FUSED_DECODE_GEMM and not can_fuse:
+            if not fused_ok:
+                _note_fused_decode_fallback("dtype-or-device")
+            elif not g["shard_contiguous"]:
+                _note_fused_decode_fallback("non-identity-block-indices")
+            else:
+                _note_fused_decode_fallback("dense-blocks-retained")
         for k in range(g["num_shards"]):
             r0, r1 = row_off[k], row_end[k]
             b0 = blk[k]
@@ -1252,6 +1315,18 @@ def _nc_prefill_fused(
             shard_cidx = cidx[b0:b0 + num_coded]
             shard_dv = dv[r0:r1] if dv is not None else None
             shard_didx = didx[d0:d0 + num_dense] if didx is not None else None
+            if can_fuse and shard_dv is None:
+                native_codebook_fused_decode_gemm(
+                    x_t,
+                    {
+                        "codes": shard_codes,
+                        "codebooks": shard_books,
+                        "scales": scales[r0:r1],
+                    },
+                    out,
+                    col_start[k],
+                )
+                continue
             if fused_ok:
                 w = torch.empty(
                     r1 - r0, (num_coded + num_dense) * block_width,

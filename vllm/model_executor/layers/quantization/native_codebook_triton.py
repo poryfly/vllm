@@ -673,3 +673,115 @@ def native_codebook_expand_weight(
             :, dense_block_indices.long()
         ] = dense_values.view(rows, -1, block_width)
     return out
+
+
+@triton.jit
+def _nc_fused_decode_gemm_kernel(
+    x_ptr,              # [batch, in_features] bf16
+    codes_ptr,          # [rows, nc, NUM_TABLES] uint8
+    codebooks_ptr,      # [nc, NUM_TABLES, K, BLOCK_W] bf16
+    scales_ptr,         # [rows] bf16
+    out_ptr,            # [batch, total_out] bf16
+    col_base,           # first output column of this shard
+    rows,               # output rows in this shard
+    batch,
+    total_out,
+    in_features,
+    nc,
+    K: tl.constexpr,
+    NUM_TABLES: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """Decode a codebook tile in place and multiply it, skipping the expand.
+
+    `coded_block_indices` must be the identity, so BK consecutive blocks are
+    BK*BLOCK_W consecutive input columns. Requires fp32 accumulation because
+    the decoded tile is bf16 and the K dim is only BK*BLOCK_W.
+
+    Args:
+        col_base: first output column this shard writes.
+        rows: output rows owned by this shard (codes/scales already sliced).
+    """
+    m0 = tl.program_id(0) * BM
+    n0 = tl.program_id(1) * BN
+    rm = m0 + tl.arange(0, BM)
+    rn = n0 + tl.arange(0, BN)
+    mask_m = rm < batch
+    mask_n = rn < rows
+    rw = tl.arange(0, BLOCK_W)
+
+    acc = tl.zeros([BM, BN], dtype=tl.float32)
+    for b0 in range(0, nc, BK):
+        rb = b0 + tl.arange(0, BK)
+        mask_b = rb < nc
+        mask_nb = mask_n[:, None] & mask_b[None, :]
+        code_off = rn[:, None] * (nc * NUM_TABLES) + rb[None, :] * NUM_TABLES
+
+        w = tl.zeros([BN, BK, BLOCK_W], dtype=tl.float32)
+        for t in tl.static_range(NUM_TABLES):
+            c = tl.load(codes_ptr + code_off + t, mask=mask_nb, other=0)
+            base = codebooks_ptr + (
+                (rb[None, :] * NUM_TABLES + t) * K + c.to(tl.int32)
+            ) * BLOCK_W
+            w += tl.load(
+                base[:, :, None] + rw[None, None, :],
+                mask=mask_nb[:, :, None], other=0.0,
+            ).to(tl.float32)
+
+        sc = tl.load(scales_ptr + rn, mask=mask_n, other=0.0).to(tl.float32)
+        wt = tl.reshape(w * sc[:, None, None], (BN, BK * BLOCK_W))
+        wt = wt.to(tl.bfloat16)
+
+        ktot: tl.constexpr = BK * BLOCK_W
+        rk = b0 * BLOCK_W + tl.arange(0, ktot)
+        xt = tl.load(
+            x_ptr + rm[:, None] * in_features + rk[None, :],
+            mask=mask_m[:, None] & (rk[None, :] < in_features), other=0.0,
+        )
+        acc = tl.dot(xt, tl.trans(wt), acc)
+
+    rcol = col_base + rn
+    tl.store(out_ptr + rm[:, None] * total_out + rcol[None, :], acc,
+             mask=mask_m[:, None] & mask_n[None, :])
+
+
+def native_codebook_fused_decode_gemm(
+    x: torch.Tensor,
+    shard: dict,
+    out: torch.Tensor,
+    col_base: int,
+    bm: int = 64,
+    bn: int = 64,
+    bk: int = 8,
+    num_warps: int = 4,
+    num_stages: int = 2,
+) -> None:
+    """Write one shard of `out` straight from its codebook, no expanded weight.
+
+    Equivalent to `F.linear(x, native_codebook_expand_weight(...))` but never
+    materialises the `[rows, in_features]` bf16 tile in HBM.
+
+    Args:
+        x: `[batch, in_features]` bf16 activations (identity basis).
+        shard: dict with `codes`, `codebooks`, `scales` already sliced to this
+            shard's rows and blocks.
+        out: `[batch, total_out]` bf16 destination.
+        col_base: first output column the shard owns.
+    """
+    codes = shard["codes"]
+    codebooks = shard["codebooks"]
+    rows, nc, num_tables = codes.shape
+    K = codebooks.shape[2]
+    block_width = codebooks.shape[3]
+    batch, in_features = x.shape
+    grid = (triton.cdiv(batch, bm), triton.cdiv(rows, bn))
+    _nc_fused_decode_gemm_kernel[grid](
+        x, codes, codebooks, shard["scales"], out,
+        col_base, rows, batch, out.shape[1], in_features, nc,
+        K=K, NUM_TABLES=num_tables, BLOCK_W=block_width,
+        BM=bm, BN=bn, BK=bk,
+        num_warps=num_warps, num_stages=num_stages,
+    )
