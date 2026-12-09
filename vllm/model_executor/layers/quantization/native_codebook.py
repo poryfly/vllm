@@ -1342,12 +1342,16 @@ def _nc_prefill_fused(
                     shard_codes, shard_books, scales[r0:r1], shard_cidx,
                     shard_dv, shard_didx, None, None, None, x2d.dtype,
                 )
-            out[:, col_start[k]:col_end[k]].copy_(
-                torch.nn.functional.linear(x_t, w)
-            )
+            # `mm(..., out=slice)` writes the column slice in place. The
+            # `copy_(F.linear(...))` form it replaces paid for a full
+            # `[batch, rows]` temporary plus a copy of it — two extra passes
+            # over the result on top of the GEMM. Verified bitwise identical
+            # to the old form, including non-contiguous slices
+            # (tools/native_codebook/research/verify_prefill_mm_out.py).
+            torch.mm(x_t, w.t(), out=out[:, col_start[k]:col_end[k]])
     for j, w in enumerate(dense_weights):
         c0, c1 = dense_cols[2 * j], dense_cols[2 * j + 1]
-        out[:, c0:c1].copy_(torch.nn.functional.linear(x2d, w))
+        torch.mm(x2d, w.t(), out=out[:, c0:c1])
 
 
 _PREFILL_COMPILED = None
