@@ -17,6 +17,7 @@ Design notes (task 3.1 research):
 """
 
 import math
+import os
 
 import torch
 import triton
@@ -29,6 +30,42 @@ import triton.language as tl
 
 def _next_pow2(x: int) -> int:
     return 1 if x == 0 else 2 ** math.ceil(math.log2(max(x, 1)))
+
+
+# Runtime gather micro-tuning switches (lookup-optimization program, exp. 17).
+# VLLM_NC_GEMV_CACHE_MOD semantics: unset -> auto (threshold heuristic below);
+# "" (set empty) -> force baseline (no modifier); ".ca"/".cg" -> forced.
+# VLLM_NC_GEMV_GROUP_SIZE > 1 is only valid for checkpoints whose grouped
+# rows share codes (plan-B shared-codeword format); on per-row-code
+# checkpoints it silently corrupts output, so it stays an explicit opt-in.
+_GEMV_CACHE_MOD = os.environ.get("VLLM_NC_GEMV_CACHE_MOD")
+if _GEMV_CACHE_MOD is not None and _GEMV_CACHE_MOD not in ("", ".ca", ".cg"):
+    raise ValueError(
+        f"VLLM_NC_GEMV_CACHE_MOD must be one of '', '.ca', '.cg', "
+        f"got {_GEMV_CACHE_MOD!r}")
+_GEMV_BLOCK_BLOCKS = int(os.environ.get("VLLM_NC_GEMV_BLOCK_BLOCKS", "0"))
+_GEMV_BLOCK_W = int(os.environ.get("VLLM_NC_GEMV_BLOCK_W", "0"))
+_GEMV_GROUP_SIZE = int(os.environ.get("VLLM_NC_GEMV_GROUP_SIZE", "0"))
+
+# Experiment-17 gate outcome: on the down_proj geometry (17.8 MiB table,
+# far beyond L1) .cg on the codebook gather is worth +2-3% by skipping L1
+# caching that cannot hit; on <=5 MiB tables it is neutral. Cache policy
+# never changes values (bit-identical), so the auto default resolves by
+# table size; the env switch or launcher kwarg (incl. explicit "") overrides.
+_CG_TABLE_BYTES = 8 * 1024 * 1024
+
+
+def _resolve_cache_mod(cache_mod: str | None,
+                       codebooks: torch.Tensor) -> str:
+    if cache_mod is None:
+        cache_mod = _GEMV_CACHE_MOD
+    if cache_mod is None:
+        table_bytes = codebooks.numel() * codebooks.element_size()
+        cache_mod = ".cg" if table_bytes > _CG_TABLE_BYTES else ""
+    if cache_mod not in ("", ".ca", ".cg"):
+        raise ValueError(f"cache_mod must be one of '', '.ca', '.cg', "
+                         f"got {cache_mod!r}")
+    return cache_mod
 
 
 # Per-device placeholders for the optional dense-block pointers.
@@ -67,6 +104,7 @@ def _nc_gemv_kernel(
     BLOCK_BLOCKS: tl.constexpr,
     BLOCK_W: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
+    CACHE_MOD: tl.constexpr = "",
 ):
     """One program per group of GROUP_SIZE output rows (broadcast)."""
     row0 = tl.program_id(0) * GROUP_SIZE
@@ -93,7 +131,7 @@ def _nc_gemv_kernel(
             code_t = tl.load(code_base + t, mask=blk_mask, other=0).to(tl.int32)
             w += tl.load(
                 book + t * K * BLOCK_W + code_t[:, None] * BLOCK_W + lane[None, :],
-                mask=blk_mask[:, None], other=0.0,
+                mask=blk_mask[:, None], other=0.0, cache_modifier=CACHE_MOD,
             ).to(tl.float32)
 
         # Load input slices for each coded block
@@ -184,6 +222,7 @@ def _nc_group_kernel(
     BLOCK_BLOCKS: tl.constexpr,
     BLOCK_W: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
+    CACHE_MOD: tl.constexpr = "",
 ):
     """One program per (group of GROUP_SIZE rows, batch row, split segment)."""
     row0 = tl.program_id(0) * GROUP_SIZE
@@ -211,7 +250,7 @@ def _nc_group_kernel(
             code_t = tl.load(code_base + t, mask=blk_mask, other=0).to(tl.int32)
             w_sum += tl.load(
                 book + t * K * BLOCK_W + code_t[:, None] * BLOCK_W + lane[None, :],
-                mask=blk_mask[:, None], other=0.0,
+                mask=blk_mask[:, None], other=0.0, cache_modifier=CACHE_MOD,
             ).to(tl.float32)
         blk_col = tl.load(
             coded_idx_ptr + blk_base + blk_offs, mask=blk_mask, other=0
@@ -368,13 +407,19 @@ def native_codebook_gemv(
     basis_vectors: torch.Tensor | None,  # [R, in_features] bf16
     basis_type: str = "dct",
     basis_factor: torch.Tensor | None = None,  # precomputed T for the reflection chain
-    group_size: int = 1,                       # rows sharing one codeword gather
+    group_size: int | None = None,             # rows sharing one codeword gather
+    cache_mod: str | None = None,      # "", ".ca", ".cg" on the codebook gather
+    block_blocks: int | None = None,   # coded-block tile; None = heuristic
 ) -> torch.Tensor:
     """Fused native codebook GEMV.
 
     Prefill-sized batches are served by the reconstruction path upstream; this
     kernel is used for decode, where it avoids materialising the dense weight.
     Returns [batch, out_features] bf16.
+
+    `group_size`/`cache_mod`/`block_blocks` default to the VLLM_NC_GEMV_*
+    switches (themselves defaulting to baseline behavior); explicit arguments
+    take precedence so probes can sweep without mutating the environment.
     """
     assert x.ndim == 2, "x must be [batch, in_features]"
     batch, in_features = x.shape
@@ -384,6 +429,14 @@ def native_codebook_gemv(
     block_width = codebooks.shape[3]
     num_dense = dense_block_indices.shape[0] if dense_block_indices is not None else 0
     has_dense = num_dense > 0
+
+    if group_size is None:
+        group_size = _GEMV_GROUP_SIZE or 1
+    cache_mod = _resolve_cache_mod(cache_mod, codebooks)
+    if _GEMV_BLOCK_W and _GEMV_BLOCK_W != block_width:
+        raise ValueError(
+            f"VLLM_NC_GEMV_BLOCK_W={_GEMV_BLOCK_W} but the codebook entry "
+            f"width is {block_width}; BLOCK_W is fixed by the checkpoint")
 
     # Apply basis transform to x once for all output rows
     if basis_vectors is not None:
@@ -414,7 +467,9 @@ def native_codebook_gemv(
     num_coded_blocks_p2 = _next_pow2(num_coded_blocks)
 
     # Fixed schedule: no autotuner dispatch on the decode hot path.
-    block_blocks = 64 if num_coded_blocks >= 64 else 32
+    if block_blocks is None:
+        block_blocks = _GEMV_BLOCK_BLOCKS or (
+            64 if num_coded_blocks >= 64 else 32)
     num_groups = out_features // group_size
     grid = (num_groups, batch)
     _nc_gemv_kernel[grid](
@@ -437,6 +492,7 @@ def native_codebook_gemv(
         BLOCK_BLOCKS=block_blocks,
         BLOCK_W=block_width,
         GROUP_SIZE=group_size,
+        CACHE_MOD=cache_mod,
         num_warps=4,
         num_stages=2,
     )
@@ -466,7 +522,9 @@ def native_codebook_group_gemv(
     group: dict,
     out: torch.Tensor,
     split: int | None = None,
-    group_size: int = 1,
+    group_size: int | None = None,
+    cache_mod: str | None = None,
+    block_blocks: int | None = None,
 ) -> None:
     """Fused GEMV for one launch group; writes its columns of `out` in place.
 
@@ -475,6 +533,8 @@ def native_codebook_group_gemv(
         group: launch group built by `_build_fused_groups`.
         out: `[batch, total_out]` bf16 buffer shared by all groups of the layer.
         split: block-dim segments; derived from `pick_split` when None.
+        group_size/cache_mod/block_blocks: like `native_codebook_gemv`;
+            None resolves to the VLLM_NC_GEMV_* switches (baseline defaults).
     """
     batch, in_features = x.shape
     total_rows = group['total_rows']
@@ -482,6 +542,13 @@ def native_codebook_group_gemv(
     num_dense = group['num_dense_blocks']
     has_dense = group['has_dense']
     block_width = group['codebooks'].shape[3]
+    if group_size is None:
+        group_size = _GEMV_GROUP_SIZE or 1
+    cache_mod = _resolve_cache_mod(cache_mod, group['codebooks'])
+    if _GEMV_BLOCK_W and _GEMV_BLOCK_W != block_width:
+        raise ValueError(
+            f"VLLM_NC_GEMV_BLOCK_W={_GEMV_BLOCK_W} but the codebook entry "
+            f"width is {block_width}; BLOCK_W is fixed by the checkpoint")
     if group_size > 1:
         split = 1  # group-broadcast reduces the grid; disable split-K
     elif batch > 1:
@@ -498,7 +565,8 @@ def native_codebook_group_gemv(
     else:
         scratch = ph_f32
     chunk = -(-num_coded // split)
-    block_blocks = 64 if chunk >= 64 else 32
+    if block_blocks is None:
+        block_blocks = _GEMV_BLOCK_BLOCKS or (64 if chunk >= 64 else 32)
     total_out = out.shape[1]
 
     _nc_group_kernel[(total_rows // group_size, batch, split)](
@@ -530,6 +598,7 @@ def native_codebook_group_gemv(
         BLOCK_BLOCKS=block_blocks,
         BLOCK_W=block_width,
         GROUP_SIZE=group_size,
+        CACHE_MOD=cache_mod,
         num_warps=4,
         num_stages=2,
     )

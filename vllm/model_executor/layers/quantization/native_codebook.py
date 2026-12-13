@@ -61,15 +61,101 @@ _ENABLE_CUSTOM_OP = os.environ.get("VLLM_NC_CUSTOM_OP", "1") != "0"
 # the prefill fusion loss documented in docs/native_codebook_27b_30pct_eval.md §3.2.
 _NC_OP_MAX_BATCH = int(os.environ.get("VLLM_NC_OP_MAX_BATCH", "1"))
 
+# Selective persistent expansion (task 3.2, openspec
+# native-codebook-optimization-experiment-program).  Comma-separated list of
+# projection selectors; a layer whose `prefix` matches (by full name, by
+# trailing kind, or "ALL" for the full upper bound) materialises its dense
+# BF16 weight at load time and serves every forward from it.  The coded
+# tensors stay loaded as the fallback: memory pressure or a kernel failure
+# simply routes back to the coded path (see _apply_fused/_apply_standalone).
+# Empty (default) = no expansion, identical to the shipped behaviour.
+_PERSISTENT_EXPANSIONS_RAW = os.environ.get("VLLM_NC_PERSISTENT_EXPANSIONS", "")
+
+
+def _persistent_expansion_selected(prefix: str) -> bool:
+    if not _PERSISTENT_EXPANSIONS_RAW:
+        return False
+    selectors = [s.strip() for s in _PERSISTENT_EXPANSIONS_RAW.split(",")
+                 if s.strip()]
+    if "ALL" in selectors:
+        return True
+    kind = prefix.split(".")[-1]
+    # Checkpoint-side names carry the HF prefix ("model.language_model."),
+    # which vLLM's WeightsMapper strips before the layers see them; match on
+    # both the exact name and the stripped form.
+    def _norm(s: str) -> str:
+        # Strip every known prefix form down to the "layers.N.*" core:
+        # checkpoint "model.language_model.layers...", engine
+        # "language_model.model.layers...", and plain "model.layers..." all
+        # refer to the same projection.
+        for junk in ("model.language_model.", "language_model.model.",
+                     "language_model.", "model."):
+            if s.startswith(junk):
+                s = s[len(junk):]
+        return s
+    n_prefix = _norm(prefix)
+    return any(prefix == s or kind == s or _norm(s) == n_prefix
+               for s in selectors)
+
+
+def _expand_group_dense(g: dict, device, dtype) -> torch.Tensor:
+    """Materialise a launch group's full dense bf16 weight.
+
+    Returns [total_rows, in_features]; used by the persistent-expansion
+    cache and by the task-3.3 measurements.  Only valid for identity block
+    indices (the same constraint as the expand prefill path).
+    """
+    from .native_codebook_triton import native_codebook_expand_weight
+
+    codes = g["codes"]
+    books = g["codebooks"]
+    bw = books.shape[3]
+    total_blocks = g["num_coded_blocks"] + g["num_dense_blocks"]
+    w = torch.empty(g["total_rows"], total_blocks * bw, device=device,
+                    dtype=dtype)
+    native_codebook_expand_weight(
+        codes, books, g["scales"], g["coded_block_indices"],
+        g["dense_values"] if g["has_dense"] else None,
+        g["dense_block_indices"] if g["has_dense"] else None,
+        w, contiguous=g.get("contiguous", False),
+    )
+    return w
+
+
 # Fuse the codebook decode into the batch>1 GEMM so the expanded bf16 weight is
-# never written to HBM. At batch 100 that saves 16.33 GiB of writes and 16.33
-# GiB of re-reads per decode step on the 30% model; the arithmetic is 18-31 %
-# slower than cuBLAS, so the win is purely the traffic it removes. Off by
-# default until the evaluation in openspec/changes/
-# native-codebook-fused-tile-decode-gemm/ clears it.
+# never written to HBM. Whether this wins depends on batch and geometry
+# (docs/native_codebook_27b_30pct_eval.md §12/§14/§15): the GEMM must be
+# bandwidth-bound (batch <= 64 measured) and the shard needs enough N-dim
+# parallelism (rows/nc >= 16) to fill the SMs while paying the gather depth.
+# Prefill (batch ~3300) must never take this path (1.65-1.69x loss). Default
+# on since the batch-partitioned dispatch gates passed (§16: c8 -20.7% TPOT,
+# no regressions); set VLLM_NC_FUSED_DECODE_GEMM=0 to roll back.
 _ENABLE_FUSED_DECODE_GEMM = (
-    os.environ.get("VLLM_NC_FUSED_DECODE_GEMM", "0") != "0"
+    os.environ.get("VLLM_NC_FUSED_DECODE_GEMM", "1") != "0"
 )
+
+# Batch ceiling for the fused decode GEMM. CUDA-graph capture evaluates the
+# dispatch per capture size, so the ceiling must align with capture buckets:
+# sizes <= 64 are all captured with the fused path, sizes >= 72 with
+# expand+GEMM. 64 is itself a capture size, so no bucket straddles it.
+_FUSED_DECODE_MAX_BATCH = int(
+    os.environ.get("VLLM_NC_FUSED_DECODE_MAX_BATCH", "64")
+)
+
+# Geometry eligibility: the fused kernel tiles N by BN, so a shard with few
+# rows per coded block cannot fill the SMs while the gather depth nc is paid
+# in full; expand+GEMM wins there. Measured on nc05's eight coded projection
+# classes (§15): winners have rows/nc >= 16.0, losers <= 9.6.
+_FUSED_DECODE_MIN_ROWS_PER_BLOCK = 16
+
+
+def _fused_decode_bn(rows: int) -> int:
+    """BN band calibrated on the three winning geometries (§15.1)."""
+    if rows >= 16384:
+        return 128
+    if rows >= 12288:
+        return 64
+    return 32
 
 # Shards that could not take the fused path while the switch was on, keyed by
 # reason. The fused kernel is only valid for identity block indices and for
@@ -79,6 +165,43 @@ _ENABLE_FUSED_DECODE_GEMM = (
 # (dict increment, no allocation) and logged once per reason.
 _FUSED_DECODE_FALLBACKS: dict[str, int] = {}
 _FUSED_DECODE_FALLBACK_LOGGED: set[str] = set()
+
+# Per-path call accounting, read by the serving-trace runner (task 2.2 of the
+# experiment program): every coded forward increments exactly one counter, so
+# the runner trace can attribute each iteration to GEMV vs expand+GEMM instead
+# of inferring it from max_num_seqs.  Counters are plain dict increments —
+# cheap enough to leave on in production, and the runner snapshots+clears them
+# per iteration.
+_PATH_CALLS: dict[str, int] = {}
+
+# Capture-time dispatch map, keyed by the input batch the dispatch decision saw.
+# CUDA-graph replay bypasses Python entirely, so per-iteration counters only
+# fire on eager calls; the replayed graph's path was baked in when the graph
+# was captured.  This map records what the dispatch chose for each capture
+# batch size, letting the serving trace attribute replay iterations to their
+# path by the graph bucket (padded rows) instead of guessing from max_num_seqs.
+_PATH_BY_BATCH: dict[int, dict[str, int]] = {}
+
+
+def _note_path(path: str, groups: int = 1, batch: int | None = None) -> None:
+    _PATH_CALLS[path] = _PATH_CALLS.get(path, 0) + groups
+    if batch is not None:
+        by_batch = _PATH_BY_BATCH.setdefault(batch, {})
+        by_batch[path] = by_batch.get(path, 0) + groups
+
+
+def nc_path_call_counts() -> dict[str, int]:
+    """Snapshot of per-path call counters since the last clear."""
+    return dict(_PATH_CALLS)
+
+
+def nc_path_calls_clear() -> None:
+    _PATH_CALLS.clear()
+
+
+def nc_path_by_batch() -> dict[int, dict[str, int]]:
+    """Capture-time dispatch decisions, keyed by input batch size."""
+    return {batch: dict(paths) for batch, paths in _PATH_BY_BATCH.items()}
 
 
 def _note_fused_decode_fallback(reason: str) -> None:
@@ -268,6 +391,14 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
     def _layer_proj_meta(self, layer_prefix: str) -> tuple[str | None, dict]:
         """Extract layer_idx and proj_name from a layer prefix, return meta."""
         # prefix format: model.layers.{i}.{scope}.{proj_name}
+        # MTP draft prefixes ("mtp.layers.0.*") must NOT inherit the target
+        # layer config: the checkpoint ships the draft weights dense, and the
+        # quant config's `layers` dict indexes *target* layers only.  Mapping
+        # mtp.layers.0 onto layers["0"] makes create_weights register coded
+        # params that load_weights can never fill ("no parameter named
+        # layers.0.mlp.down_proj.weight", 2026-12-10 MTP smoke).  Force dense.
+        if layer_prefix.startswith("mtp.") or ".mtp." in layer_prefix:
+            return None, {"mode": "dense"}
         parts = layer_prefix.split(".")
         for i, part in enumerate(parts):
             if part == "layers" and i + 1 < len(parts):
@@ -282,6 +413,10 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
 
     def _fused_shard_meta(self, layer_prefix: str) -> list[tuple[str, dict]]:
         """For a fused layer, return [(shard_prefix, proj_meta), ...] ordered."""
+        # MTP draft layers are dense (see _layer_proj_meta).
+        if layer_prefix.startswith("mtp.") or ".mtp." in layer_prefix:
+            return [(s, {"mode": "dense"}) for s in
+                    _FUSED_PROJS.get(layer_prefix.split(".")[-1], [])]
         parts = layer_prefix.split(".")
         fused_name = parts[-1]
         shards = _FUSED_PROJS.get(fused_name, [])
@@ -503,7 +638,66 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
         elif hasattr(layer, "codes"):
             self._build_standalone_group(layer)
 
+        self._maybe_persistent_expansion(layer)
         self._cache_custom_op_meta(layer)
+
+    def _maybe_persistent_expansion(self, layer: nn.Module) -> None:
+        """Materialise the dense weight for selected projections (3.2).
+
+        Selection is prefix-based (full name, trailing kind, or ALL).  The
+        dense tensor is registered as `_nc_persistent_dense`; forward paths
+        check it first and fall back to the coded path on any failure.  The
+        checkpoint is never modified; switching the env off restores the
+        coded path exactly (nothing else reads `_nc_persistent_dense`).
+        """
+        prefix = getattr(layer, "prefix", "")
+        groups = getattr(layer, "_nc_groups", None)
+        standalone = getattr(layer, "_nc_standalone_group", None)
+        # Standalone groups only: a fused layer's dense-buffer assembly would
+        # have to interleave coded and dense shard columns, and the standalone
+        # forward path is the proven-correct one.  Fused layers stay on the
+        # coded path even when selected (they keep the fallback semantics).
+        if standalone is not None:
+            g_list = [standalone]
+        elif groups is not None and len(groups) == 1 and not getattr(
+                layer, "_nc_shard_names", None):
+            g_list = list(groups)
+        else:
+            return
+        if not g_list or not _persistent_expansion_selected(prefix):
+            return
+        codes = getattr(layer, "codes", None)
+        if codes is None:
+            return
+        device = codes.device
+        dtype = torch.bfloat16
+        try:
+            weights = [_expand_group_dense(g, device, dtype) for g in g_list]
+        except Exception as e:
+            logger.warning(
+                "native_codebook: persistent expansion declined for %s (%s); "
+                "the coded path remains active.", prefix, e,
+            )
+            return
+        if len(weights) == 1:
+            layer._nc_persistent_dense = weights[0]
+        else:
+            # Fused layer: groups write disjoint column ranges; assemble one
+            # dense buffer [total_out, in_f] from the group outputs.
+            total_out = getattr(layer, "_nc_total_out", None)
+            if total_out is None:
+                total_out = sum(w.shape[0] for w in weights)
+            in_f = weights[0].shape[1]
+            merged = torch.empty(total_out, in_f, device=device, dtype=dtype)
+            for g, w in zip(g_list, weights):
+                c0 = g["col_starts"].item() if hasattr(g["col_starts"], "item") else g["col_starts"][0]
+                merged[c0:c0 + w.shape[0], :] = w
+            layer._nc_persistent_dense = merged
+        logger.info(
+            "native_codebook: persistent expansion active for %s "
+            "(%.2f GiB dense)", prefix,
+            layer._nc_persistent_dense.numel() * 2 / 2**30,
+        )
 
     def _cache_custom_op_meta(self, layer: nn.Module) -> None:
         """Flatten launch groups once so the per-call cost stays host-side only."""
@@ -770,6 +964,20 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
                    and not getattr(layer, "_force_pt_path", False))
         group = getattr(layer, "_nc_standalone_group", None)
 
+        persistent = getattr(layer, "_nc_persistent_dense", None)
+        if persistent is not None and on_cuda:
+            try:
+                out = torch.nn.functional.linear(x, persistent, bias)
+                _note_path("persistent_dense", 1, batch)
+                return out
+            except Exception as e:
+                logger.warning(
+                    "native_codebook: persistent dense forward failed for %s "
+                    "(%s); falling back to the coded path.",
+                    getattr(layer, "prefix", "?"), e,
+                )
+                _note_path("persistent_dense_fallback", 1, batch)
+
         if on_cuda and group is not None:
             from .native_codebook_triton import apply_basis_q_batched
             if basis_vectors is not None:
@@ -840,6 +1048,20 @@ class NativeCodebookLinearMethod(QuantizeMethodBase):
         on_cuda = (x2d.device.type == "cuda"
                    and not getattr(layer, "_force_pt_path", False))
         groups = getattr(layer, "_nc_groups", None)
+
+        persistent = getattr(layer, "_nc_persistent_dense", None)
+        if persistent is not None and on_cuda and basis_vectors is None:
+            try:
+                out = torch.nn.functional.linear(x, persistent, bias)
+                _note_path("persistent_dense", len(getattr(layer, "_nc_groups", []) or [1]), batch)
+                return out
+            except Exception as e:
+                logger.warning(
+                    "native_codebook: persistent dense forward failed for %s "
+                    "(%s); falling back to the coded path.",
+                    getattr(layer, "prefix", "?"), e,
+                )
+                _note_path("persistent_dense_fallback", 1, batch)
 
         # Apply Q transform to x once — shared across sub-projections in this layer
         if basis_vectors is not None:
@@ -1243,6 +1465,7 @@ def _nc_fused_forward_impl(
     groups = _decode_groups(group_tensors, group_meta)
 
     if batch <= max_batch:
+        _note_path("gemv", len(groups), batch)
         xt = x_t.contiguous()
         for g, _ in groups:
             native_codebook_group_gemv(
@@ -1254,6 +1477,8 @@ def _nc_fused_forward_impl(
         return
 
     # Prefill: rebuild each shard's dense weight, then a plain GEMM per shard.
+    # Path accounting happens per shard inside `_nc_prefill_fused` (a group can
+    # mix fused and expanded shards, e.g. in_proj_qkvz).
     _prefill_fused(x2d, x_t, out, group_tensors, group_meta,
                    dense_weights, dense_cols)
 
@@ -1273,6 +1498,7 @@ def _nc_prefill_fused(
     )
 
     fused_ok = x2d.dtype == torch.bfloat16 and x2d.device.type == "cuda"
+    batch = x2d.size(0)
     block_width = 8
     for g, (row_off, row_end, blk, dense_blk, col_start, col_end) in _decode_groups(
         group_tensors, group_meta
@@ -1287,20 +1513,24 @@ def _nc_prefill_fused(
         num_dense = g["num_dense_blocks"]
         block_width = books.shape[3]
         # The fused kernel needs identity block indices (BK consecutive blocks
-        # must be consecutive input columns) and no retained dense blocks.
-        can_fuse = (
+        # must be consecutive input columns), no retained dense blocks, and a
+        # batch within the bandwidth-bound window (prefill must never fuse).
+        base_fuse = (
             fused_ok
             and _ENABLE_FUSED_DECODE_GEMM
             and g["shard_contiguous"]
             and not g["has_dense"]
+            and batch <= _FUSED_DECODE_MAX_BATCH
         )
-        if _ENABLE_FUSED_DECODE_GEMM and not can_fuse:
+        if _ENABLE_FUSED_DECODE_GEMM and not base_fuse:
             if not fused_ok:
                 _note_fused_decode_fallback("dtype-or-device")
             elif not g["shard_contiguous"]:
                 _note_fused_decode_fallback("non-identity-block-indices")
-            else:
+            elif g["has_dense"]:
                 _note_fused_decode_fallback("dense-blocks-retained")
+            else:
+                _note_fused_decode_fallback("batch-above-ceiling")
         for k in range(g["num_shards"]):
             r0, r1 = row_off[k], row_end[k]
             b0 = blk[k]
@@ -1310,7 +1540,17 @@ def _nc_prefill_fused(
             shard_cidx = cidx[b0:b0 + num_coded]
             shard_dv = dv[r0:r1] if dv is not None else None
             shard_didx = didx[d0:d0 + num_dense] if didx is not None else None
+            # Geometry eligibility is per shard: a fused layer can mix
+            # eligible and ineligible shards (e.g. in_proj_qkv 10240 rows
+            # fuses while in_proj_z 6144 rows expands).
+            can_fuse = (
+                base_fuse
+                and r1 - r0 >= _FUSED_DECODE_MIN_ROWS_PER_BLOCK * num_coded
+            )
+            if base_fuse and not can_fuse:
+                _note_fused_decode_fallback("rows-per-block-below-16")
             if can_fuse and shard_dv is None:
+                _note_path("fused_decode", 1, batch)
                 native_codebook_fused_decode_gemm(
                     x_t,
                     {
@@ -1320,8 +1560,16 @@ def _nc_prefill_fused(
                     },
                     out,
                     col_start[k],
+                    bm=64,
+                    bn=_fused_decode_bn(r1 - r0),
+                    # Gather loads depend on the codes load and cannot be
+                    # software-pipelined; stages=2 only burns SMEM and
+                    # occupancy. Calibrated optimum is 1 (§15, and the
+                    # fused-tile probe's num_stages=1 default).
+                    num_stages=1,
                 )
                 continue
+            _note_path("expand+gemm", 1, batch)
             if fused_ok:
                 w = torch.empty(
                     r1 - r0, (num_coded + num_dense) * block_width,
@@ -1413,6 +1661,7 @@ def _nc_standalone_forward_impl(
     batch = x2d.size(0)
 
     if batch <= max_batch:
+        _note_path("gemv", 1, batch)
         xt = x_t.contiguous()
         if use_group_gemv:
             native_codebook_group_gemv(xt, g, out, group_size=group_size)
@@ -1432,8 +1681,40 @@ def _nc_standalone_forward_impl(
     # The expand kernel does not apply a basis transform, so fall back when one
     # is present.
     if not has_basis and x2d.dtype == torch.bfloat16 and x2d.device.type == "cuda":
-        from .native_codebook_triton import native_codebook_expand_weight
+        from .native_codebook_triton import (
+            native_codebook_expand_weight,
+            native_codebook_fused_decode_gemm,
+        )
 
+        # Same batch-and-geometry dispatch as the fused-layer path, for
+        # standalone coded projections (down_proj etc.). None of nc05's
+        # standalone shards pass the rows/nc rule, but a future checkpoint
+        # could carry one that does.
+        if (
+            _ENABLE_FUSED_DECODE_GEMM
+            and batch <= _FUSED_DECODE_MAX_BATCH
+            and g["shard_contiguous"]
+            and not g["has_dense"]
+            and g["total_rows"]
+            >= _FUSED_DECODE_MIN_ROWS_PER_BLOCK * g["num_coded_blocks"]
+        ):
+            _note_path("fused_decode", 1, batch)
+            native_codebook_fused_decode_gemm(
+                x2d,
+                {
+                    "codes": g["codes"],
+                    "codebooks": g["codebooks"],
+                    "scales": g["scales"],
+                },
+                out,
+                0,
+                bm=64,
+                bn=_fused_decode_bn(g["total_rows"]),
+                num_stages=1,  # see the fused-layer call site above
+            )
+            return
+
+        _note_path("expand+gemm", 1, batch)
         bw = g["codebooks"].shape[3]
         w = torch.empty(
             g["total_rows"],
@@ -1453,6 +1734,7 @@ def _nc_standalone_forward_impl(
         torch.mm(x2d, w.t(), out=out)
         return
 
+    _note_path("reconstruct_fallback")
     w = _reconstruct_from_tensors(
         g["codes"], g["codebooks"], g["scales"], g["coded_block_indices"],
         g["dense_values"] if g["has_dense"] else None,
