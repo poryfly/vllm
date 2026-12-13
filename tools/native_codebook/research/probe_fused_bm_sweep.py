@@ -14,19 +14,30 @@ sweep never varied (it fixed BM=64 for every config while varying BN/BK).
 
 Usage:
   CUDA_VISIBLE_DEVICES=5 python probe_fused_bm_sweep.py
+  CUDA_VISIBLE_DEVICES=5 python probe_fused_bm_sweep.py \
+      --batches 2,4,8,16,32,64 --bms 32,64,128 --out-json out.json
+
+The fused arm calls the production `native_codebook_fused_decode_gemm`
+wrapper (the kernel the dispatch actually launches), not the local `_k`
+copy. Defaults reproduce the original big-batch sweep.
 """
 
 import argparse
+import json
 
 import torch
 import triton
 import triton.language as tl
 
-GEOM = [
-    ("gate/up", 17408, 640, 256, 5120),
-    ("down", 5120, 2176, 256, 17408),
-    ("qkv/k", 6080, 640, 128, 5120),
-]
+GEOM = {
+    "gate/up": (17408, 640, 256, 5120),
+    "down": (5120, 2176, 256, 17408),
+    "qkv/k": (6080, 640, 128, 5120),
+    # nc05 50%-model classes (codes shapes pulled from the checkpoint)
+    "q_proj": (12288, 640, 256, 5120),
+    "in_proj_qkv": (10240, 640, 128, 5120),
+    "in_proj_z": (6144, 640, 256, 5120),
+}
 
 
 @triton.jit
@@ -96,12 +107,24 @@ def timeit(fn, warm=3, reps=20):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.parse_args()
+    ap.add_argument("--batches", default="128,512,1024,2048,3300")
+    ap.add_argument("--bms", default="64,128,256")
+    ap.add_argument("--bns", default="64,128")
+    ap.add_argument("--geoms", default="gate/up,down,qkv/k")
+    ap.add_argument("--stages", type=int, default=1)
+    ap.add_argument("--out-json", default=None)
+    args = ap.parse_args()
+    batches = [int(b) for b in args.batches.split(",")]
+    bms = [int(b) for b in args.bms.split(",")]
+    bns = [int(b) for b in args.bns.split(",")]
+    geom_names = args.geoms.split(",")
     torch.cuda.init()
     m = _load()
     print(f"GPU: {torch.cuda.get_device_name(0)}\n")
+    records = []
 
-    for tag, rows, nc, K, in_f in GEOM:
+    for tag in geom_names:
+        rows, nc, K, in_f = GEOM[tag]
         g = torch.Generator(device="cuda").manual_seed(0)
         codes = torch.randint(0, K, (rows, nc, 2), device="cuda",
                               dtype=torch.uint8, generator=g)
@@ -115,9 +138,10 @@ def main():
                                         contiguous=True)
         print(f"=== {tag}  rows={rows} nc={nc} K={K} ===")
         print(f"  {'batch':>5} {'exp+GEMM':>9} " +
-              " ".join(f"{'BM=' + str(bm):>9}" for bm in (64, 128, 256)) +
-              f" {'best':>9} {'vs base':>8}")
-        for batch in (128, 512, 1024, 2048, 3300):
+              " ".join(f"{'BM=' + str(bm):>9}" for bm in bms) +
+              f" {'best':>9} {'vs base':>8} {'maxrel':>8}")
+        shard = {"codes": codes, "codebooks": books, "scales": sc}
+        for batch in batches:
             x = torch.randn(batch, in_f, device="cuda", dtype=torch.bfloat16)
             ref = None
             y = torch.empty(batch, rows, device="cuda", dtype=torch.bfloat16)
@@ -132,16 +156,17 @@ def main():
                 ref = torch.mm(x, w.t()).float()
                 denom = ref.abs().mean().clamp_min(1e-6)
             times = {}
-            for bm in (64, 128, 256):
-                for bn in (64, 128):
+            best_rel = {}
+            best_bn = {}
+            for bm in bms:
+                for bn in bns:
                     o = torch.full((batch, rows), float("nan"), device="cuda",
                                    dtype=torch.bfloat16)
-                    grid = (triton.cdiv(batch, bm), triton.cdiv(rows, bn))
 
-                    def f(bm=bm, bn=bn, o=o, grid=grid):
-                        _k[grid](x, codes, books, sc, o, rows, batch, in_f, nc,
-                                 K=K, NT=2, BW=8, BM=bm, BN=bn, BK=8,
-                                 num_warps=4, num_stages=1)
+                    def f(bm=bm, bn=bn, o=o):
+                        m.native_codebook_fused_decode_gemm(
+                            x, shard, o, 0, bm=bm, bn=bn, bk=8,
+                            num_warps=4, num_stages=args.stages)
                     try:
                         f()
                         torch.cuda.synchronize()
@@ -150,22 +175,42 @@ def main():
                     rel = ((o.float() - ref).abs().mean() / denom).item()
                     if torch.isnan(o).any() or rel > 1e-2:
                         continue
-                    prev = times.get(bm)
                     t = timeit(f)
+                    prev = times.get(bm)
                     if prev is None or t < prev:
                         times[bm] = t
+                        best_rel[bm] = rel
+                        best_bn[bm] = bn
             if not times:
                 continue
             cols = " ".join(f"{times[bm] * 1e3:9.1f}" if bm in times
-                            else f"{'—':>9}" for bm in (64, 128, 256))
+                            else f"{'—':>9}" for bm in bms)
             best_bm = min(times, key=times.get)
+            max_rel = max(best_rel.values())
             print(f"  {batch:5d} {t_base * 1e3:9.1f} {cols} "
                   f"{times[best_bm] * 1e3:9.1f} "
-                  f"{times[best_bm] / t_base:7.2f}x")
+                  f"{times[best_bm] / t_base:7.2f}x {max_rel:8.1e}")
+            records.append({
+                "geometry": tag, "rows": rows, "nc": nc, "K": K,
+                "batch": batch, "base_ms": t_base,
+                "per_bm_ms": {str(bm): times[bm] for bm in bms
+                              if bm in times},
+                "per_bm_best_bn": {str(bm): best_bn[bm] for bm in bms
+                                   if bm in best_bn},
+                "best_bm": best_bm, "best_ms": times[best_bm],
+                "ratio_vs_base": times[best_bm] / t_base,
+                "max_rel_err": max_rel,
+                "num_stages": args.stages,
+            })
             del x, y, ref
         print()
         del codes, books, sc, w
         torch.cuda.empty_cache()
+
+    if args.out_json:
+        with open(args.out_json, "w") as fh:
+            json.dump({"results": records}, fh, indent=1)
+        print(f"[written] {args.out_json} ({len(records)} cells)")
 
 
 if __name__ == "__main__":

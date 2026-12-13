@@ -1,25 +1,18 @@
 #!/usr/bin/env python3
-"""Does the fused decode GEMM win anywhere between batch 1 and 64?
+"""Compare expand+GEMM with fused decode GEMM over a batch sweep.
 
-Every negative result for `_nc_fused_decode_gemm_kernel` so far came from
-batch=100, where the decode GEMM is compute-bound and saving bytes is worth
-nothing (docs/native_codebook_perf_methodology.md, B2/B3). The tile axes were
-swept at that operating point only, with BM=64 fixed as the SMEM default.
+For the fused kernel, grid m-dim = cdiv(batch, BM), n-dim = cdiv(rows, BN).
+Each M-tile program rebuilds the weight tile for its N/K tiles; therefore the
+logical codebook gather requests scale with cdiv(batch, BM), even though L2
+may serve repeated addresses. This is not a measurement of physical HBM bytes.
 
-That matters because BM is the one knob that trades against batch:
+The sweep covers the checkpoint's projection geometries, weighted by their
+share of the codebook-pair count. It measures kernel time only, not end-to-end
+serving throughput, and does not include CUDA-graph/scheduler overhead.
 
-    grid m-dim     = cdiv(batch, BM)
-    tl.dot work    = BM rows of output, of which min(batch, BM) are real
-
-At batch=8 with BM=64 the dot does 8x the necessary tensor-core work. So the
-comparison was never run at the batch where the gather can actually amortise.
-
-This sweeps batch x (BM, BN, BK, warps) over the geometries the shipped
-checkpoint actually has, weighted by their share of the codebook traffic.
-
-    per-8-weights traffic   dense bf16            16 B
-                            fused (gather table)   2 B + 32/ceil(batch/BM)
-                            expand + F.linear     16 B write + 16 B read
+    per 8-weight block: dense bf16             16 B read
+                        expand + GEMM          16 B write + 16 B read
+                        fused logical gather   32 B x cdiv(batch, BM)
 
 Usage:
   CUDA_VISIBLE_DEVICES=4 python probe_fused_batch_sweep.py
@@ -45,7 +38,8 @@ GEOMETRIES = [
     ("attn_z    6144x640 ", 6144, 640, 5120, 4),
     ("qkv_small 1024x640 ", 1024, 640, 5120, 3),
 ]
-TOTAL_PAIRS = 1095_760_384
+TOTAL_PAIRS = sum(rows * nc * count
+                  for _, rows, nc, _, count in GEOMETRIES)
 
 BATCHES = [1, 2, 4, 8, 16, 32, 64, 100]
 
@@ -182,7 +176,7 @@ def main():
             del x, out, w, ref
             torch.cuda.empty_cache()
 
-        print(f"  --- whole decode step (all 107 coded projections) ---")
+        print("  --- weighted estimate for 107 coded projections ---")
         print(f"      expand+F.linear {tot_exp:7.2f} ms")
         print(f"      fused (best)    {tot_fus:7.2f} ms   "
               f"{tot_fus/tot_exp:.2f}x of expand")
@@ -195,19 +189,23 @@ def main():
 
     print("########## summary: fused vs expand, whole decode step ##########")
     print(f"  {'batch':>6} {'expand':>9} {'fused':>9} {'ratio':>7}  "
-          f"{'fused GB/s':>10}")
-    # gather traffic = 2 tables x 8 bf16 = 32 B per (row, block) pair, and it
-    # does NOT scale with batch: the decoded tile is built once per step and
-    # reused across the BM batch rows of the dot.
-    gbytes = TOTAL_PAIRS * 32
+          f"{'logical GB/s':>12}")
+    pairs_by_label = {label: rows * nc * count
+                      for label, rows, nc, _, count in GEOMETRIES}
     for batch in batches:
         r = results.get(batch)
         if not r:
             continue
+        gbytes = sum(
+            pairs_by_label[g["label"]] * 32
+            * ((batch + g["cfg"][0] - 1) // g["cfg"][0])
+            for g in r["per_geom"]
+        )
+        r["logical_gather_bytes"] = gbytes
         print(f"  {batch:6d} {r['expand_ms']:9.2f} {r['fused_ms']:9.2f} "
-              f"{r['ratio']:7.2f}x {gbytes/(r['fused_ms']*1e-3)/1e9:10.0f}")
-    print(f"\n  (gather traffic is {gbytes/2**30:.2f} GiB per step at every "
-          f"batch: 32 B per codebook pair)")
+              f"{r['ratio']:7.2f}x {gbytes/(r['fused_ms']*1e-3)/1e9:12.0f}")
+    print("\n  Logical table loads include M-tile repetition; "
+          "this is not measured DRAM bandwidth.")
 
     if args.json_out:
         with open(args.json_out, "w") as f:

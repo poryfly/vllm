@@ -7,8 +7,8 @@ same parameters the bench was given (100 x 512 in / 64 out).
 
 Two arms, because the prefill/decode split cannot be read off a single run:
 
-  out=1   ~all prefill (+ exactly 1 decode step per request)
-  out=64  the benchmark
+  out=1   prefill only (the first output token is emitted by prefill)
+  out=64  the benchmark, with 63 decode steps per request
 
 Invariants printed and checked (methodology B1):
   1. sum(kernel) / wall            -> GPU duty cycle, must be plausible
@@ -17,7 +17,8 @@ Invariants printed and checked (methodology B1):
 
 Cross-checks that catch workload mistakes (methodology A1):
   - expand kernel launches / 107 coded projections = number of layer passes
-  - decode steps = passes(out=64) - passes(out=1) + 1, must equal 63
+  - when both arms have matching prefill and full graph replay is captured,
+    decode passes = passes(out=64) - passes(out=1)
 
 Usage:
   CUDA_VISIBLE_DEVICES=4 python probe_bench_attribution.py

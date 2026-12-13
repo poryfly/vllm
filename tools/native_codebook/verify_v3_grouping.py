@@ -36,7 +36,10 @@ _reconstruct_weight = _nc._reconstruct_weight
 
 model_dir = sys.argv[1]
 cfg = json.load(open(f'{model_dir}/config.json'))
+# Multimodal wrappers (e.g. nc05) nest the LM config under `text_config`
+# while quantization_config stays at the top level.
 qc = NativeCodebookConfig.from_config(cfg['quantization_config'])
+cfg = cfg.get('text_config', cfg)
 method = NativeCodebookLinearMethod(qc)
 hidden = cfg['hidden_size']
 head_dim = cfg.get('head_dim') or hidden // cfg['num_attention_heads']

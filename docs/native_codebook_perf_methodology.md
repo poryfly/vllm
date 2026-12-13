@@ -33,6 +33,21 @@
 > 参考基准（2026-12-09）：卡 0/1/2/3 常年有他人负载，卡 6/7 常驻大显存任务；
 > 只有 4、5 是干净的。
 
+### A1b　不要从仓库根目录启动基准（2026-12-09 实测踩坑）
+
+vLLM 的模型架构检查在**子进程**里执行（`python -m vllm.model_executor.models.registry`），
+`python -m` 会把**当前工作目录**放进 `sys.path[0]`。从 vLLM 源码仓库根目录启动基准时，
+子进程把未编译的仓库树当作 `vllm` 包导入（主进程用的是 editable/site-packages 安装，两者并存），
+在 `vllm.vllm_flash_attn` 等需要编译扩展的模块上静默失败——报错点离根因很远。
+
+**规则**
+- 基准驱动脚本一律先 `cd` 到中立目录（如 `.scratch/`、 `/tmp`），再启动任何 vLLM 进程。
+- 同一原因下，`python -c` 交互验证也不能在仓库根目录做导入结论测试。
+
+**检查项**
+- [ ] 启动目录不在任何 vllm 源码树根目录
+- [ ] 主进程与检查子进程解析出的 `vllm.__file__` 一致（日志各打印一次）
+
 ### A1　先钉死被测负载，所有派生量都由它反推
 
 **踩过的坑**：探针用 33-token 的英文句子，benchmark 用 512-token 随机输入。
@@ -72,17 +87,9 @@ prefill 与 decode 的 token 比例因此差了 **16 倍**（3300:6400 vs 51200:
 
 **根因**：decode batch 选择代码路径，路径决定瓶颈，三者是同一个变量的三个投影。
 
-```
-decode batch = 1        2 .. 64              >= 128
-      |                    |                    |
-_nc_group_kernel      expand + GEMM        expand + GEMM
-  (GEMV，查表乘法)
-      |                    |                    |
-expand 不使用           expand 占 decode 24%   expand 占比下降
-      |                    |                    |
-L2 随机 gather         GEMM 贴访存墙         GEMM 贴计算墙
-(14.47 ps/对，已贴顶)   -> 融合赢 25-28%      -> 融合输 1.65x
-```
+默认 custom-op 阈值为 1：输入行数 1 走 GEMV，大于 1 走 expand+GEMM。
+行数不等同于请求数；graph padding 和混合 prefill/decode 都可能改变形状。
+具体瓶颈与融合收益需按几何、实际行数和执行阶段测量。
 
 **规则**
 - 任何归因必须同时标注三件事：`max_num_seqs`、**实测的** decode batch、实际走的代码路径。
@@ -92,16 +99,18 @@ L2 随机 gather         GEMM 贴访存墙         GEMM 贴计算墙
 decode_steps = (expand_calls_out64 − expand_calls_out1) / 107
 ```
 
-  每个 decode step 恰好触发 107 次 expand，与并发无关。满并发下它碰巧等于
-  `tokens/request − 1`，但低并发下不成立，写死会得到错误的每步成本。
+  该核对式只适用于每次 forward 确实执行 107 个 expand、两臂 prefill 工作一致、
+  且 profiler 完整捕获所有重放的场景。batch=1 GEMV 不执行 expand，dense 也没有 expand，
+  因而不能用此公式计数。以 scheduler/runner 的迭代记录为准，独立统计纯 decode 与混合步骤。
+  `sum(output_len−1)` 是请求级 decode token 工作量，不是全局批次的 step 数。
 - 并发还会反向影响 prefill：`max_num_seqs` 越小，prefill 分块越多
   （mns=500 时 4 块，mns=1 时 100 块），prefill 侧的 expand 总次数随之上跳 25 倍。
   **decode 侧变轻、prefill 侧变重，两个方向必须分别报告。**
 
 **检查项**
-- [ ] 报告写明 `max_num_seqs` 与实测 decode batch
+- [ ] 报告写明 `max_num_seqs`、实际 decode rows/batch 与 graph padding
 - [ ] 写明走 GEMV 还是 expand+GEMM
-- [ ] decode step 数由 expand 调用次数反推，不是假设的
+- [ ] 全局 decode step 数来自 runner/scheduler 记录；expand 次数仅在适用条件下核对
 - [ ] 若结论要跨并发使用，显式标注"未验证"
 
 ---
@@ -116,29 +125,28 @@ decode_steps = (expand_calls_out64 − expand_calls_out1) / 107
 **规则**：以下三条同时成立，归因才有效
 
 ```
-1) wall  = GPU_busy + gaps          (GPU 占空比要能解释)
-2) sum(buckets) = GPU_busy          (桶要能加总)
-3) FLOPs / wall ≤ 可达峰值          (算力审计，不得超 100%)
+1) wall = GPU_busy_union + gaps    (计时区间相同；busy 为 GPU 时间线区间并集)
+2) sum(buckets) = sum(kernel_ms)   (桶对所有 kernel 去重、完整分配)
+3) executed_FLOPs / wall ≤ 同口径算力参考值 (实际 position、padding、lm_head 等分别计数)
 ```
 
 任一条不闭合，**该次归因作废，不得据此下结论**。
 
 **检查项**
 - [ ] 打印 GPU 占空比
-- [ ] 桶时间之和 = GPU 总时间
+- [ ] 桶时间之和 = kernel 累计时间；多 stream 重叠时不能当 busy，busy 另算区间并集
 - [ ] 算力占用率在 [0, 100%] 之内（超 100% 说明峰值或 FLOP 计数错）
 
 ### B2　区分"可省成本"与"已被遮盖成本"
 
 **踩过的坑（本项目方法错误之一）**：字节账把"GEMM 回读 16.33 GiB 权重"记为成本。
-但 batch=100 的 GEMM 已达 **84% 计算受限**，那些字节被计算完全遮盖，是**免费的**。
-整条"融合 tile 解码 GEMM"路线之所以被立项，就是因为把免费的东西算成了可省成本。
+历史某几何 batch=100 的 GEMM 达到约 84% 的算力参考值，说明不能把权重读字节按带宽直接换算为可省时间。
+但这不证明串行 expand 免费，也不证明融合必输；应测 expand→GEMM 整条关键路径。
 
 **规则**
 - 要砍掉某项开销，**先证明它在关键路径上**：去掉它，时间真的会减少。
-- 判断方法：该资源（带宽/算力/延迟）的利用率是否接近饱和？
-  - 带宽利用率低 + 算力利用率高 → 带宽可省部分 ≈ 0
-  - 反之亦然
+- 利用率帮助提出瓶颈假设；还需时间线和受控消融验证串行阶段是否在关键路径上。
+- 算力、带宽都不高时，应检查指令依赖、occupancy、寄存器、launch 与 CPU 提交空隙。
 
 **检查项**
 - [ ] 对每个"要省掉的开销"，给出了它所在资源的利用率
@@ -163,28 +171,44 @@ decode_steps = (expand_calls_out64 − expand_calls_out1) / 107
 | 64 | 31.03 | 46.75 | 1.51x |
 | 100 | 38.00 | 68.89 | 1.81x |
 
-错在**假设了不存在的复用**：融合 kernel 里展开后的权重 tile 是按**输出行**构建的，
-batch 维只出现在 `tl.dot` 的 M 上。所以码表 gather 量 = `rows × nc × 32 B`，
-**与 batch 完全无关**。batch 只摊薄 codes 本身（占编码层字节的 12.5%），不摊薄表读。
+错在**假设了不存在的跨 token 复用**：在实际扫到的 `batch≤32` 配置中，`BM≥batch`，所以每个输出行 tile 只 gather 一次，fused kernel 的 logical table gather 为 `rows × nc × 32 B`。但这不能推广到任意 batch：kernel grid 的 M 维为 `ceil(batch/BM)`，当 batch 超过 BM 时，每个 M tile 都会重建其权重 tile，logical gather requests 按该因子增加；codes loads 也在 M tile 内重复。L2 可能命中这些重复地址，因此 logical requests 不等于 HBM traffic，需分别测量。
 
-真正该先写下来的恒等式：
+真正该先写下来的恒等式（在**每个输出权重 tile 仅构建一次**时）：
 
 ```
 一个 codebook block = 8 个权重 = 16 B (bf16)
-重建它:  T0[c0] 16 B + T1[c1] 16 B = 32 B   (表读)
-物化它:  写 16 B        + 读 16 B   = 32 B   (expand+GEMM)
+重建它:  T0[c0] 16 B + T1[c1] 16 B = 32 B   (逻辑表读取)
+物化它:  写 16 B        + 读 16 B   = 32 B   (expand+GEMM 的逻辑权重写/读)
 ```
 
-**两条路搬的字节数相等，且都是 bf16 的 2 倍。** 这就是为什么 fused 只能赢 9%，
-以及为什么修好 kernel 里 1.68x 的浪费之后仍然输 1.6 倍。
+**这个局部 logical-byte 恒等式不是整条路径的实际 DRAM 流量或时间恒等式。** expand+GEMM 与 fused 的中间写读、L2 命中、M tile 重复 gather、cuBLAS/Triton 计算效率都不同，必须以各路径实测 counter 和时间闭合；不能仅凭两条局部字节数相等就跳过 A/B。
 
 **新增检查项**
 - [ ] 声称"按 batch 摊薄"前，**在 kernel 里找到 batch 维实际出现在哪**（是 gather 的
       索引维，还是只进了 dot 的 M？）
-- [ ] 把"每单位工作量搬多少字节"写成**与 batch 无关**的式子，再检查它是否真的是常数
-- [ ] 两条候选路径**各自的字节数**先算出来比一比；相等就不要做 A/B，直接放弃
+- [ ] 写出包含 batch、BM 和缓存层级假设的字节模型，不预设它与 batch 无关
+- [ ] 对照两条完整路径的流量和时间；局部字节相等不能作为放弃 A/B 的依据
 - [ ] 平坦的性能曲线（batch 1→32 几乎不变）是"成本与 batch 无关"的强信号，
       不要当成"还没调好"
+
+#### B2.2　不同路径的 gather 复用不能混写（2026-12-09 审计补充）
+
+“batch 是否摊薄码表读取”必须指明 kernel 路径：
+
+| 路径 | 默认行为 | batch 对 gather 的作用 |
+|---|---|---|
+| `_nc_group_kernel` GEMV | custom-op 阈值默认 1 | grid 含 batch 维，每个输入行 program 独立查表；不跨 token 复用 |
+| `_nc_expand_kernel` + GEMM | 默认 batch>1 路径 | expand 按权重对运行一次，随后 GEMM 消费所有输入行；不是每行重复 expand |
+| `_nc_fused_decode_gemm_kernel` | 实验开关默认关闭 | grid 为 `(ceil(batch/BM), ceil(rows/BN))`；每个 M tile 重建权重 tile，logical gather requests 乘 `ceil(batch/BM)`，但实际 HBM bytes 还取决于 L2 命中 |
+
+不要将 logical load volume 写成实际 DRAM traffic；两者要由 L2/DRAM counters 分别验证。高并发端到端吞吐改善也不能单独证明码表流量下降。
+
+**检查项**
+- [ ] 写明测试的 kernel 路径、BM/BN/BK 与 batch 的定义
+- [ ] 区分 logical load requests、L2 sectors、DRAM bytes 和时间
+- [ ] 高并发结论附实际 batch histogram，不用 `max_num_seqs` 代替
+
+---
 
 ### B3　先做 roofline 分类，再选优化方向
 
@@ -197,8 +221,9 @@ B < 脊点 -> 访存受限 -> 省字节有意义
 B > 脊点 -> 计算受限 -> 只有减少 FLOPs 或提高精度效率才有意义
 ```
 
-H20 实测：`137 TFLOP/s ÷ 3.34 TB/s ≈ 41`，即**脊点在 batch≈41**。
-这解释了为什么同一个融合方案在 batch≤64 赢、batch=3300 输——不是实现问题，是物理。
+H20 历史参考：`137 TFLOP/s ÷ 3.34 TB/s ≈ 41`。这是只计权重读流量的理想 GEMM 参考脊点，
+不是实际 dispatch 阈值。真实几何、激活/输出流量、padding、cache 和指令效率会改变边界。
+它不证明串行 expand 已被隐藏，也不单独证明任何融合实现必输。
 
 **检查项**
 - [ ] 对目标 batch 做了 roofline 分类
@@ -299,6 +324,22 @@ H20 实测：`137 TFLOP/s ÷ 3.34 TB/s ≈ 41`，即**脊点在 batch≈41**。
 | 占空比缺口 | 未计入 GPU 的时间去哪了（调度/空闲/拷贝） |
 | 与前一次的差异 | 每个显著差异都要解释，解释不了就标"未解释" |
 | 证据等级 | 每个结论标 实测/推导/推断 |
+| manifest | 每份结果 JSON 附 experiment manifest（模型/GPU/源码 hash/seed） |
+
+### E1　在线（serving）结果的附加字段
+
+2026-12-09 的突发实验暴露了三个 online-only 的坑，补进纪律：
+
+1. **计数器是累计的**。`vllm:num_preemptions_total`、queue histogram
+   都是 server 生命周期内累计。跨档位/轮次比较必须做**相邻快照差分**，
+   "每档新增"才可比；直接抄累计值会得到单调递增的假"每档"数。
+2. **批级 ≠ 每请求**。`llm.generate` 整批摊销出的 T1/TPOT 与
+   server + bench serve 统计的每请求 TTFT/TPOT 是两个量，名字必须带
+   口径（本文统一用 batch_T1 / batch_TPOT vs 在线 TTFT/TPOT）。
+3. **未重复的在线结果只能标"观察值"**。serving 突发实验每档至少
+   3 轮、轮间交替 arm 顺序之前，任何 arm 间比值都不能写成结论。
+   server start time 与轮次编号必须写进结果 JSON，便于排查 server
+   状态漂移（长驻 server 的 KV 碎片会让后跑的 arm 吃亏）。
 
 ---
 

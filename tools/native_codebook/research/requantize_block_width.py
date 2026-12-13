@@ -73,8 +73,9 @@ def load_projection(model_dir: Path, proj_key: str) -> dict:
     model_dir = Path(model_dir)
     qcfg = load_quant_config(model_dir)
     parts = proj_key.split(".")
-    # model.layers.{i}.{scope}.{name}
-    layer_idx = int(parts[2])
+    # model.layers.{i}.{scope}.{name}, or with a prefix such as
+    # model.language_model.layers.{i}.{scope}.{name} (Qwen3.8 checkpoints).
+    layer_idx = int(parts[parts.index("layers") + 1])
     proj_name = parts[-1]
     meta = qcfg["layers"][str(layer_idx)][proj_name]
 

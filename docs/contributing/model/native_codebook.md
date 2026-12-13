@@ -184,19 +184,22 @@ use `--max-num-seqs 500` or lower.
 
 ### Compile path and the custom-op boundary
 
-`torch.compile` evaluates the `batch <= 16` dispatch once, while tracing, and
-vLLM installs `torch.compiler.skip_all_guards_unsafe`, which drops the guards
-that would have forced a recompile. Left alone the warmup batch freezes the
-branch, and decode replays the full weight-reconstruction path instead of the
-lookup kernel. The linear layer is therefore wrapped in
-`torch.library.custom_op` (`native_codebook_fused`, `native_codebook_standalone`)
-so the dispatch runs at execution time.
+Without the custom op, `torch.compile` would evaluate the batch-size dispatch
+once, while tracing, and vLLM installs
+`torch.compiler.skip_all_guards_unsafe`, which drops the guards that would
+have forced a recompile. Left alone the warmup batch freezes the branch, and
+decode replays the full weight-reconstruction path instead of the lookup
+kernel. The linear layer is therefore wrapped in `torch.library.custom_op`
+(`native_codebook_fused`, `native_codebook_standalone`) so the dispatch runs
+at execution time. Inside the op, `VLLM_NC_OP_MAX_BATCH` (default 1) is the
+lookup-kernel ceiling; the older `batch <= 16` threshold only applies to the
+`VLLM_NC_CUSTOM_OP=0` fallback.
 
 | Env var | Default | Effect |
 |---|---|---|
 | `VLLM_NC_CUSTOM_OP` | `1` | `0` restores the previous behaviour: decode rebuilds the weights (slower), but prefill reconstruction can be fused by Inductor |
 | `VLLM_NC_OP_MAX_BATCH` | `1` | Batch ceiling for the lookup kernel inside the op. Do not raise it — at batch > 1 the kernel re-reads the codebook for every row, and expand-then-GEMM wins |
-| `VLLM_NC_FUSED_DECODE_GEMM` | `0` | `1` fuses the codebook decode into the batch > 1 GEMM so the expanded bf16 weight never reaches HBM. Measured **slower** than expand-then-GEMM on the 30% model (0.88× throughput), so it stays off; see `docs/native_codebook_27b_30pct_eval.md` for the measurements. Requires identity block indices and no retained dense blocks — those shards fall back and log a warning |
+| `VLLM_NC_FUSED_DECODE_GEMM` | `0` | `1` fuses the codebook decode into the batch > 1 GEMM so the expanded bf16 weight never reaches HBM. Measured slower end-to-end than expand-then-GEMM on the 30% model (0.63× throughput after the dispatch fix; earlier 0.88× was measured with a dispatch defect), so it stays off; the tuned per-batch sweep is in `docs/native_codebook_decode_cost_model.md` §4. Requires identity block indices and no retained dense blocks — those shards fall back and log a warning |
 
 Turning the op off buys back first-token latency and gives up decode
 throughput. Measured on Qwen3.8-27B, one H20, TP=1, 512 in / 64 out:
@@ -250,8 +253,10 @@ at large batch sizes.
 
 ### Stage 2 — Triton fused kernel
 
-For decode (batch ≤ 16) on CUDA, `apply()` dispatches to
-`native_codebook_triton.native_codebook_gemv()`. The kernel fuses:
+With the default custom op, batch 1 dispatches to
+`native_codebook_triton.native_codebook_group_gemv()` and larger batches take
+the expand-then-GEMM path (see above). With `VLLM_NC_CUSTOM_OP=0`, the older
+`batch <= 16` rule dispatches to `native_codebook_gemv()`. The kernel fuses:
 
 1. Codebook lookup (table 0 + table 1 per block)
 2. Element-wise add of two entries
@@ -314,7 +319,9 @@ python tools/native_codebook/benchmark_native_codebook.py \
 DCT basis is expected. Check `basis_type` in the layer's `quantization_config`.
 
 **Slow decode**: Confirm Stage 2 (Triton) is active by checking that
-`_force_pt_path` is not set and `batch <= 16`.
+`_force_pt_path` is not set and that the decode batch is within the
+lookup-kernel ceiling (`VLLM_NC_OP_MAX_BATCH`, default 1; `batch <= 16` only
+when the custom op is disabled).
 
 **Launch grouping and split-K**: at load time, fused layers group coded
 sub-projections by `(K, num_coded_blocks, has_dense, num_dense_blocks)` and
